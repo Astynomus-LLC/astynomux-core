@@ -2,7 +2,7 @@ use std::io;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
-use astynomux_core::{config::Config, server};
+use astynomux_core::{config::Config, intercept, server};
 
 const USAGE: &str = "Usage: astynomux-core [--config PATH]\nServe local sessions. Use `astynomux-cli create` to start a child.";
 
@@ -32,11 +32,24 @@ fn shutdown() -> io::Result<impl Future<Output = io::Result<()>>> {
     })
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let path = match args.next().as_deref().map(|s| s.to_str()) {
         None => None,
+        Some(Some("--foreground")) => {
+            let harness = args.next().context("missing foreground harness")?;
+            let executable = args.next().context("missing foreground executable")?;
+            ensure!(args.next().is_none(), "unexpected foreground arguments");
+            return intercept::run(harness, executable.into());
+        }
+        #[cfg(windows)]
+        Some(Some("--cmd-init")) => return intercept::install_cmd_aliases(),
+        #[cfg(windows)]
+        Some(Some("--cmd-probe")) => {
+            let harness = args.next().context("missing console alias")?;
+            ensure!(args.next().is_none(), "unexpected console arguments");
+            return intercept::cmd_probe(harness);
+        }
         Some(Some("--help" | "-h")) => {
             println!("{USAGE}");
             return Ok(());
@@ -45,5 +58,10 @@ async fn main() -> Result<()> {
         _ => bail!("{USAGE}"),
     };
     ensure!(args.next().is_none(), "{USAGE}");
+    serve(path)
+}
+
+#[tokio::main]
+async fn serve(path: Option<PathBuf>) -> Result<()> {
     server::run(Config::load(path.as_deref())?, shutdown()?).await
 }

@@ -212,10 +212,14 @@ impl Agents {
 
     /// One reducer for the selected adapter and direct native UI evidence.
     pub(super) fn publish(&mut self, pane: PaneId, obs: Observation) {
-        self.reduce(pane, obs, false);
+        self.reduce(pane, obs, None);
     }
 
-    fn reduce(&mut self, pane: PaneId, obs: Observation, from_tree: bool) {
+    pub(super) fn publish_acp(&mut self, pane: PaneId, obs: Observation) {
+        self.reduce(pane, obs, Some("acp"));
+    }
+
+    fn reduce(&mut self, pane: PaneId, obs: Observation, direct: Option<&str>) {
         let lane = self.panes.get_mut(&pane).expect("validated generation");
         let previous = lane.last.as_ref().map(|e| e.state);
         if previous == Some(obs.state) {
@@ -230,13 +234,11 @@ impl Agents {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as u64,
-            source: if from_tree {
-                "tsp"
-            } else {
-                lane.adapter.as_deref().unwrap_or("screen")
-            }
-            .to_owned(),
-            confidence: if from_tree || lane.adapter.is_some() {
+            source: direct
+                .or(lane.adapter.as_deref())
+                .unwrap_or("screen")
+                .to_owned(),
+            confidence: if direct.is_some() || lane.adapter.is_some() {
                 Confidence::High
             } else {
                 Confidence::Low
@@ -292,10 +294,13 @@ impl Server {
         let (pane, _) = r.helper_route(&run)?;
         r.agents
             .publish(pane, Observation::new(AgentState::Working));
+        let session = r.agents.panes[&pane].session;
+        r.note_activity(session)?;
         Ok(Reply::Ok)
     }
 
     pub(super) async fn helper_report(&self, run: String, report: String) -> Outcome<Reply> {
+        let _settling = self.settling.lock().await;
         let mut r = self.registry.lock().await;
         let (pane, coordinator) = r.helper_route(&run)?;
         if report.trim().is_empty() {
@@ -316,6 +321,8 @@ impl Server {
         // releasing the lock. The report is private to the addressed inbox.
         r.agents.publish(pane, Observation::new(AgentState::Done));
         let event = r.agents.last(pane).expect("published Done");
+        r.record_activity(SessionId(event.session));
+        r.note_activity(SessionId(coordinator))?;
         r.mailboxes.append(
             event.session,
             coordinator,
@@ -341,7 +348,14 @@ impl Server {
         } else {
             r.agents.install(session, pane, None, None, generation);
         }
-        let p = r.sessions.get(session).unwrap().pane(pane).unwrap();
+        let p = if let Some(launch) = r.foregrounds.get(&pane) {
+            let Some(terminal) = launch.terminal() else {
+                return;
+            };
+            terminal
+        } else {
+            r.sessions.get(session).unwrap().pane(pane).unwrap()
+        };
         let tree = p.screen().activity_cut();
         if sample_rows || tree.is_some() {
             r.agents.panes.get_mut(&pane).unwrap().display = Some(tokio::spawn(display(
@@ -393,7 +407,13 @@ async fn display(
                 r.agents.clear_source(pane, "tsp");
             }
             if let Some(obs) = obs {
-                r.agents.reduce(pane, obs, native);
+                let previous = r.agents.panes[&pane].last.as_ref().map(|event| event.state);
+                let changed = previous != Some(obs.state);
+                r.agents.reduce(pane, obs, native.then_some("tsp"));
+                if changed && native {
+                    let session = r.agents.panes[&pane].session;
+                    r.record_activity(session);
+                }
             }
         }
         previous = activity;

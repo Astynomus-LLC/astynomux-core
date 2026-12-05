@@ -57,6 +57,11 @@ pub(super) fn check_exit(child: &mut dyn Child) -> io::Result<Option<ExitStatus>
     child.wait().map(Some)
 }
 
+pub(super) fn shell_controls_terminal(_: &dyn MasterPty, _: u32) -> bool {
+    // Console aliases do not expose a trusted idle/job-control cut.
+    false
+}
+
 pub(super) fn signal(child: &dyn Child, _: &dyn MasterPty, signal: Signal) -> Result<()> {
     if signal != Signal::Kill {
         return Err(io::Error::new(
@@ -112,6 +117,7 @@ pub(super) fn start_io(
                     Err(e) => break Err(e),
                 }
             };
+            drop(reader);
             output.finish(result);
         })?;
     Ok(Reader {

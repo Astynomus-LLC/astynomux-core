@@ -67,6 +67,10 @@ pub(super) async fn prepare(
 ) -> Result<CommandBuilder> {
     validate_path(cwd)?;
     if let Some(tree) = worktree {
+        ensure!(
+            !tree.removed,
+            "this session's worktree was cleaned up; its branch and history remain"
+        );
         worktree::configure_child(&tree.path, &tree.branch, |key| command.env_remove(key)).await?;
     }
     ensure!(

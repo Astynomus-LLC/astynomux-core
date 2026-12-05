@@ -52,9 +52,11 @@ impl Mailboxes {
 
 impl Server {
     pub(super) async fn send_message(&self, from: u64, to: u64, text: String) -> Outcome<Reply> {
+        let _settling = self.settling.lock().await;
         let mut r = self.registry.lock().await;
         r.session(from)?;
         r.session(to)?;
+        r.note_activity(SessionId(to))?;
         let sequence = r.mailboxes.append(from, to, MailBody::Text { text });
         Ok(Reply::Sent { sequence })
     }

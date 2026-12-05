@@ -27,6 +27,11 @@ impl Server {
             )
         };
         let snapshot = if let Some(tree) = &tree {
+            if tree.removed {
+                return Err(Fault::invalid(anyhow::anyhow!(
+                    "this session's worktree was cleaned up; its branch and history remain"
+                )));
+            }
             let snapshot =
                 Snapshot::capture(&tree.path, &tree.branch, tree.base.as_deref()).await?;
             input
@@ -61,6 +66,7 @@ impl Server {
                         path,
                         branch: name.clone(),
                         base,
+                        removed: false,
                     }),
                 )
             }

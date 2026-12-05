@@ -34,9 +34,20 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    pub async fn start(base: &Path, mut command: Command) -> Result<Self> {
+    pub async fn start(base: &Path, command: Command) -> Result<Self> {
+        Self::start_with_config(base, command, "").await
+    }
+
+    pub async fn start_with_config(
+        base: &Path,
+        mut command: Command,
+        settings: &str,
+    ) -> Result<Self> {
         let config = base.join("mux.toml");
-        fs::write(&config, "data_dir='data'\nsocket_path='data/socket'\n")?;
+        fs::write(
+            &config,
+            format!("data_dir='data'\nsocket_path='data/socket'\n{settings}"),
+        )?;
         let socket = base.join("data/socket");
         let mut process = command
             .arg("--config")

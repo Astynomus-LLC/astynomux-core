@@ -134,6 +134,94 @@ pub(super) fn peer(kind: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn approvals(
+    daemon: &socket::Daemon,
+    kind: &str,
+    work: &std::path::Path,
+    s: u64,
+    pane: u64,
+) -> Result<Vec<Value>> {
+    let sub = json!({"type":"subscribe_conversation","session":s,"pane":pane,"controls":true});
+    let mut live = daemon.open(sub).await?;
+    let snapshot = live.next().await?;
+    assert_eq!(snapshot["pane"], pane);
+    assert_eq!(snapshot["items"], json!([]));
+    let mut items = Vec::new();
+    let mut previous = None;
+    for intent in ["reject_once", "allow_once"] {
+        daemon
+            .call(
+                json!({"type":"prompt","session":s,"pane":pane,"text":"Create a note."}),
+                "ok",
+            )
+            .await?;
+        let request = loop {
+            let m = live.next().await?;
+            if m["type"] == "conversation_update" {
+                replay(&mut items, &m["change"])?;
+                if m["change"]["item"]["type"] == "permission" {
+                    break m["change"]["item"].clone();
+                }
+            } else {
+                ensure!(
+                    m["controls"]["turn"]["state"] != "stopped",
+                    "{kind} stopped before approval"
+                );
+            }
+        };
+        assert!(!work.join(FILE).exists(), "{kind} wrote before selection");
+        let key = &request["request_key"];
+        let option = request["options"]
+            .as_array()
+            .context("permission options")?
+            .iter()
+            .find(|o| o["intent"] == intent)
+            .with_context(|| format!("{kind}: {intent} not offered: {request}"))?;
+        let answer = |key: &Value| json!({"type":"answer_permission","session":s,"pane":pane,"request_key":key,"option_id":option["id"]});
+        if let Some(old) = &previous {
+            assert_eq!(daemon.call(answer(old), "error").await?["code"], "conflict");
+        }
+        daemon.call(answer(key), "ok").await?;
+        previous = Some(key.clone());
+        loop {
+            let m = live.next().await?;
+            if m["type"] == "conversation_update" {
+                replay(&mut items, &m["change"])?;
+            }
+            if m["controls"]["turn"]["state"] == "ready" {
+                break;
+            }
+            ensure!(
+                m["controls"]["turn"]["state"] != "stopped",
+                "{kind} stopped after approval"
+            );
+        }
+        let allow = intent == "allow_once";
+        assert_eq!(work.join(FILE).exists(), allow);
+        assert!(
+            items
+                .iter()
+                .any(|i| i["request_key"] == *key && i["outcome"]["option_id"] == option["id"])
+        );
+        assert!(items.iter().any(|i| i["type"] == "tool"
+            && i["tool_id"] == request["tool_id"]
+            && i["status"] == if allow { "completed" } else { "failed" }));
+    }
+    assert_eq!(fs::read(work.join(FILE))?, CONTENT.as_bytes());
+    assert!(items.iter().any(|i| i["type"] == "diff"
+        && i["before"].is_null()
+        && i["after"] == CONTENT
+        && i["written"] == false));
+    assert_eq!(
+        items
+            .iter()
+            .filter(|i| i["role"] == "agent" && i["text"] == "Decision received.")
+            .count(),
+        2
+    );
+    Ok(items)
+}
+
 pub(super) async fn exercise() -> Result<()> {
     let dir = socket::private_dir("mux-adapt-")?;
     let mut daemon = start(dir.path()).await?;
@@ -149,81 +237,14 @@ pub(super) async fn exercise() -> Result<()> {
             .await?;
         let s = &created["session"]["id"];
         let sub = json!({"type":"subscribe_conversation","session":s,"controls":true});
-        let mut live = daemon.open(sub.clone()).await?;
-        assert_eq!(live.next().await?["items"], json!([]));
-        let mut items = Vec::new();
-        let mut previous = None;
-        for intent in ["reject_once", "allow_once"] {
-            daemon
-                .call(
-                    json!({"type":"prompt","session":s,"text":"Create a note."}),
-                    "ok",
-                )
-                .await?;
-            let request = loop {
-                let m = live.next().await?;
-                if m["type"] == "conversation_update" {
-                    replay(&mut items, &m["change"])?;
-                    if m["change"]["item"]["type"] == "permission" {
-                        break m["change"]["item"].clone();
-                    }
-                } else {
-                    ensure!(
-                        m["controls"]["turn"]["state"] != "stopped",
-                        "{kind} stopped before approval"
-                    );
-                }
-            };
-            assert!(!work.join(FILE).exists(), "{kind} wrote before selection");
-            let key = &request["request_key"];
-            let option = request["options"]
-                .as_array()
-                .context("permission options")?
-                .iter()
-                .find(|o| o["intent"] == intent)
-                .with_context(|| format!("{kind}: {intent} not offered: {request}"))?;
-            let answer = |key: &Value| json!({"type":"answer_permission","session":s,"request_key":key,"option_id":option["id"]});
-            if let Some(old) = &previous {
-                assert_eq!(daemon.call(answer(old), "error").await?["code"], "conflict");
-            }
-            daemon.call(answer(key), "ok").await?;
-            previous = Some(key.clone());
-            loop {
-                let m = live.next().await?;
-                if m["type"] == "conversation_update" {
-                    replay(&mut items, &m["change"])?;
-                }
-                if m["controls"]["turn"]["state"] == "ready" {
-                    break;
-                }
-                ensure!(
-                    m["controls"]["turn"]["state"] != "stopped",
-                    "{kind} stopped after approval"
-                );
-            }
-            let allow = intent == "allow_once";
-            assert_eq!(work.join(FILE).exists(), allow);
-            assert!(
-                items
-                    .iter()
-                    .any(|i| i["request_key"] == *key && i["outcome"]["option_id"] == option["id"])
-            );
-            assert!(items.iter().any(|i| i["type"] == "tool"
-                && i["tool_id"] == request["tool_id"]
-                && i["status"] == if allow { "completed" } else { "failed" }));
-        }
-        assert_eq!(fs::read(work.join(FILE))?, CONTENT.as_bytes());
-        assert!(items.iter().any(|i| i["type"] == "diff"
-            && i["before"].is_null()
-            && i["after"] == CONTENT
-            && i["written"] == false));
-        assert_eq!(
-            items
-                .iter()
-                .filter(|i| i["role"] == "agent" && i["text"] == "Decision received.")
-                .count(),
-            2
-        );
+        let items = approvals(
+            &daemon,
+            kind,
+            &work,
+            s.as_u64().context("session id")?,
+            created["session"]["pane"].as_u64().context("pane id")?,
+        )
+        .await?;
         // Never respawn a raw CLI as though it spoke ACP. Mutation forces a durable cut.
         daemon
             .call(

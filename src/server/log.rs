@@ -70,15 +70,15 @@ async fn tail(
                     let Some(server) = server.upgrade() else {
                         return Ok(());
                     };
-                    if server
-                        .registry
-                        .lock()
-                        .await
-                        .agents
-                        .report(run, observation)
-                        .is_err()
-                    {
+                    let mut registry = server.registry.lock().await;
+                    let Ok(pane) = registry.agents.route(run) else {
                         return Ok(());
+                    };
+                    if registry.agents.report(run, observation).is_err() {
+                        return Ok(());
+                    }
+                    if let Some(event) = registry.agents.last(pane) {
+                        registry.record_activity(crate::SessionId(event.session));
                     }
                 }
             }

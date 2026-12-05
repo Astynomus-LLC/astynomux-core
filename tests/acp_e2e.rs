@@ -7,6 +7,11 @@ mod adapters;
 mod controls;
 #[path = "acp_e2e/interactive.rs"]
 mod interactive;
+#[cfg(unix)]
+#[path = "acp_e2e/interception.rs"]
+mod interception;
+#[path = "acp_e2e/settlement.rs"]
+mod settlement;
 #[path = "../examples/support/socket.rs"]
 mod socket;
 
@@ -520,13 +525,23 @@ async fn exercise() -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    const TESTS: [&str; 3] = [
+    const TESTS: &[&str] = &[
         "stdio_agent_over_daemon_socket",
         "interactive_controls_over_daemon_socket",
         "native_adapters_over_daemon_socket",
+        #[cfg(unix)]
+        "interactive_shell_launch_interception",
+        "settling_transitions_over_daemon_socket",
+        "settling_clock_and_worktree_guards",
+        #[cfg(unix)]
+        "settling_pull_requests_and_permissions",
     ];
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        #[cfg(unix)]
+        Some("--launch-peer") => {
+            return interception::peer(args.get(1).context("missing harness")?, &args[2..]);
+        }
         Some("--native-peer") => return adapters::peer(args.get(1).context("missing adapter")?),
         Some("--acp-fixture") => return fixture(1),
         Some("--incompatible-fixture") => return fixture(99),
@@ -536,6 +551,12 @@ fn main() -> Result<()> {
                 args.iter().any(|a| a == "--test-gates"),
             );
         }
+        Some("--settlement-peer") => {
+            return settlement::peer(args.get(1).context("missing settlement mode")?);
+        }
+        Some("--settlement-action") => settlement::print_and_wait(),
+        #[cfg(unix)]
+        Some("--settlement-gh") => return settlement::gh(Path::new(&args[1]), &args[2..]),
         Some("--pty-fixture") => loop {
             std::thread::park();
         },
@@ -553,7 +574,7 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    for (index, name) in TESTS.into_iter().enumerate() {
+    for name in TESTS {
         if args
             .first()
             .is_some_and(|a| !a.starts_with('-') && !name.contains(a.as_str()))
@@ -562,10 +583,19 @@ fn main() -> Result<()> {
         }
         rt.block_on(async {
             timeout(Duration::from_secs(20), async {
-                match index {
-                    0 => exercise().await,
-                    1 => controls::exercise().await,
-                    _ => adapters::exercise().await,
+                match *name {
+                    "stdio_agent_over_daemon_socket" => exercise().await,
+                    "interactive_controls_over_daemon_socket" => controls::exercise().await,
+                    "native_adapters_over_daemon_socket" => adapters::exercise().await,
+                    #[cfg(unix)]
+                    "interactive_shell_launch_interception" => interception::exercise().await,
+                    "settling_transitions_over_daemon_socket" => settlement::transitions().await,
+                    "settling_clock_and_worktree_guards" => settlement::clock_and_guards().await,
+                    #[cfg(unix)]
+                    "settling_pull_requests_and_permissions" => {
+                        settlement::pr_and_permissions().await
+                    }
+                    _ => unreachable!(),
                 }
             })
             .await

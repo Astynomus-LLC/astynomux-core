@@ -1,4 +1,4 @@
-//! Create linked Git worktrees; never remove, prune or reset one.
+//! Create linked Git worktrees, or remove an unused clean checkout without deleting its branch.
 
 use std::{
     collections::BTreeSet,
@@ -163,6 +163,101 @@ pub(crate) async fn configure_child(
         remove_env(key);
     }
     Ok(())
+}
+
+/// The caller has excluded daemon-owned processes and new launches. Git's own
+/// non-forced remove is the final dirt/lock guard against external changes.
+pub(crate) async fn remove_clean(data_dir: &Path, path: &Path, branch: &str) -> Result<bool> {
+    validate_name(branch)?;
+    let root = data_dir.join("worktrees");
+    if path != root.join(branch)
+        || !path.symlink_metadata()?.is_dir()
+        || !path.join(".git").symlink_metadata()?.is_file()
+        || path.canonicalize()? != root.canonicalize()?.join(branch)
+    {
+        return Ok(false);
+    }
+    let cwd = path.canonicalize()?;
+    let top = git_output(
+        local_git(path).args(["rev-parse", "--show-toplevel"]),
+        "worktree root",
+    )
+    .await?;
+    if Path::new(std::str::from_utf8(&top)?.trim_end_matches(['\r', '\n'])).canonicalize()? != cwd {
+        return Ok(false);
+    }
+    let dirs = git_output(
+        local_git(path).args([
+            "rev-parse",
+            "--absolute-git-dir",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ]),
+        "worktree Git directories",
+    )
+    .await?;
+    let mut dirs = std::str::from_utf8(&dirs)?.lines();
+    let (Some(admin), Some(common), None) = (dirs.next(), dirs.next(), dirs.next()) else {
+        return Ok(false);
+    };
+    let (admin, common) = (Path::new(admin), Path::new(common));
+    if !admin.is_absolute() || !common.is_absolute() || common.canonicalize()?.starts_with(&cwd) {
+        return Ok(false);
+    }
+    let status = git_output(
+        local_git(path).args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+            "--ignored=matching",
+        ]),
+        "worktree status",
+    )
+    .await?;
+    if !status.is_empty() {
+        return Ok(false);
+    }
+    let head = local_git(path)
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .output()
+        .await?;
+    if !head.status.success()
+        || std::str::from_utf8(&head.stdout)?.trim_end_matches(['\r', '\n'])
+            != format!("refs/heads/{branch}")
+    {
+        return Ok(false);
+    }
+    // A clean porcelain status does not imply a completed Git operation.
+    for name in [
+        "HEAD.lock",
+        "index.lock",
+        "MERGE_HEAD",
+        "MERGE_AUTOSTASH",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+    ] {
+        match admin.join(name).symlink_metadata() {
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    // Run from outside the checkout (notably, Windows cannot remove a
+    // directory used as the deleting Git process's cwd).
+    let output = local_git(&root)
+        .arg("--git-dir")
+        .arg(common)
+        .args(["worktree", "remove", "--"])
+        .arg(path)
+        .output()
+        .await?;
+    Ok(output.status.success() && !path.exists())
 }
 
 /// Snapshot a quiescent, ordinary checkout. The index records modes/blob IDs;

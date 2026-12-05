@@ -6,8 +6,11 @@ mod acp;
 pub mod agent;
 pub mod config;
 pub mod conversation;
+#[doc(hidden)]
+pub mod github_cli;
 pub mod handoff;
 mod input;
+pub mod intercept;
 mod layout;
 pub mod mail;
 pub mod protocol;

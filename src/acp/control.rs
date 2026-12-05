@@ -5,6 +5,7 @@ use serde_json::json;
 
 pub(super) struct PendingPermission {
     id: Id,
+    key: u64,
     item: Arc<ConversationItem>,
 }
 
@@ -38,7 +39,7 @@ impl Actor {
             permit,
             ack,
         } = envelope;
-        if permit.is_some() && !self.permissions.is_empty() {
+        if permit.is_some() && self.has_permissions() {
             drop(permit);
             return reject(ack, ControlError::Conflict("a permission is still pending"));
         }
@@ -59,19 +60,52 @@ impl Actor {
         self.permissions.iter().any(|p| &p.id == id)
     }
 
+    fn forget_permission(&self, key: u64) -> bool {
+        let mut live = self.live();
+        let Some(index) = live.permission_keys.iter().position(|&k| k == key) else {
+            return false;
+        };
+        live.permission_keys.remove(index);
+        true
+    }
+
+    fn claim_permission(&self, key: u64) -> bool {
+        let mut live = self.live();
+        let Some(index) = live.permission_keys.iter().position(|&k| k == key) else {
+            return false;
+        };
+        live.permission_keys.remove(index);
+        live.handling_request = true;
+        true
+    }
+
+    async fn cancel_permission(
+        &self,
+        wire: &mut Wire<impl AsyncBufRead + Unpin, impl AsyncWrite + Unpin>,
+        pending: PendingPermission,
+    ) -> Result<Option<ConversationUpdate>> {
+        if !self.claim_permission(pending.key) {
+            return Ok(None);
+        }
+        let result = pending.cancel(wire).await;
+        self.live().handling_request = false;
+        result.map(Some)
+    }
+
     /// The native harness no longer accepts this request (e.g. timeout or
     /// cancellation). Close the original card without sending an answer.
     pub(super) async fn withdraw(&mut self, id: &Id) -> Result<()> {
         let Some(index) = self.permissions.iter().position(|p| &p.id == id) else {
             return Ok(()); // A selection or host cancellation crossed the withdrawal.
         };
-        let change = self
-            .permissions
-            .swap_remove(index)
-            .resolved(PermissionOutcome::Cancelled);
+        let pending = self.permissions.swap_remove(index);
+        if !self.forget_permission(pending.key) {
+            return Ok(()); // A settled request stays unanswered in the transcript.
+        }
+        let change = pending.resolved(PermissionOutcome::Cancelled);
         self.emit(HostEvent {
             changes: vec![change],
-            observation: self.permissions.is_empty().then(|| match self.turn {
+            observation: (!self.has_permissions()).then(|| match self.turn {
                 TurnState::Running { .. } | TurnState::Cancelling { .. } => {
                     Observation::new(AgentState::Working)
                 }
@@ -94,6 +128,7 @@ impl Actor {
         };
         let request = PendingPermission {
             id,
+            key,
             item: Arc::new(row),
         };
         let observation = if matches!(self.turn, TurnState::Cancelling { .. }) {
@@ -106,6 +141,7 @@ impl Actor {
                 item: request.item.clone(),
             });
             self.permissions.push(request);
+            self.live().permission_keys.push(key);
             Some(Observation::reason(
                 AgentState::WaitingForInput,
                 "permission requested",
@@ -126,23 +162,16 @@ impl Actor {
         option_id: String,
         ack: Ack,
     ) -> Result<()> {
-        let Some((index, pending, options)) =
-            self.permissions
-                .iter()
-                .enumerate()
-                .find_map(|(i, p)| match p.item.as_ref() {
-                    ConversationItem::Permission {
-                        request_key,
-                        options,
-                        ..
-                    } if *request_key == key => Some((i, p, options)),
-                    _ => None,
-                })
-        else {
-            return reject(
-                ack,
-                ControlError::Conflict("permission is no longer pending"),
-            );
+        let unavailable = ControlError::Conflict("permission is no longer pending");
+        let Some(index) = self.permissions.iter().position(|p| p.key == key) else {
+            return reject(ack, unavailable);
+        };
+        if !self.live().permission_keys.contains(&key) {
+            return reject(ack, unavailable);
+        }
+        let pending = &self.permissions[index];
+        let ConversationItem::Permission { options, .. } = pending.item.as_ref() else {
+            unreachable!()
         };
         if !options.iter().any(|o| o.id == option_id) {
             return reject(
@@ -150,18 +179,24 @@ impl Actor {
                 ControlError::Invalid("option was not offered for this permission"),
             );
         }
-        wire.result(
-            &pending.id,
-            json!({"outcome":{"outcome":"selected","optionId":option_id}}),
-        )
-        .await?;
+        if !self.claim_permission(key) {
+            return reject(ack, unavailable);
+        }
+        let written = wire
+            .result(
+                &pending.id,
+                json!({"outcome":{"outcome":"selected","optionId":option_id}}),
+            )
+            .await;
+        self.live().handling_request = false;
+        written?;
         let change = self
             .permissions
             .swap_remove(index)
             .resolved(PermissionOutcome::Selected { option_id });
         self.commit(HostEvent {
             changes: vec![change],
-            observation: self.permissions.is_empty().then(|| match self.turn {
+            observation: (!self.has_permissions()).then(|| match self.turn {
                 TurnState::Running { .. } => Observation::new(AgentState::Working),
                 _ => Observation::reason(AgentState::WaitingForInput, "ready for a prompt"),
             }),
@@ -191,12 +226,16 @@ impl Actor {
         // Publish each successful write even if a later response fails. The
         // final barrier commits all of them before the local caller gets ok.
         while let Some(pending) = self.permissions.pop() {
+            let Some(change) = self.cancel_permission(wire, pending).await? else {
+                continue;
+            };
             self.emit(event).await?;
             event = HostEvent {
-                changes: vec![pending.cancel(wire).await?],
+                changes: vec![change],
                 ..HostEvent::default()
             };
         }
+        event.controls = Some(self.controls());
         self.commit(event).await?;
         let _ = ack.send(Ok(()));
         Ok(())
@@ -264,7 +303,9 @@ impl Actor {
                     // has answered outstanding requests. They cannot be used
                     // as authorization in any future turn.
                     while let Some(pending) = self.permissions.pop() {
-                        let change = pending.cancel(wire).await?;
+                        let Some(change) = self.cancel_permission(wire, pending).await? else {
+                            continue;
+                        };
                         self.emit(HostEvent {
                             changes: vec![change],
                             ..HostEvent::default()
@@ -273,9 +314,10 @@ impl Actor {
                     }
                 }
                 ensure!(
-                    self.permissions.is_empty(),
+                    !self.has_permissions(),
                     "turn finished with unresolved permissions"
                 );
+                self.permissions.clear();
                 self.turn = turn;
                 drop(pending._permit);
                 self.emit(HostEvent {
@@ -502,5 +544,84 @@ mod tests {
             .collect();
         assert_eq!(permissions, [Some(&PermissionOutcome::Cancelled)]);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dismissing_a_permission_revokes_the_key_without_writing_to_the_agent() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, duplex, split};
+
+        timeout(Duration::from_secs(2), async {
+            let root = tempfile::tempdir()?;
+            let (actor, mut events) = Actor::new(
+                "session".into(),
+                Models::default(),
+                fs::Root::open(root.path().into())?,
+                root.path(),
+            );
+            let child = Command::new("sleep").arg("30").kill_on_drop(true).spawn()?;
+            let (local, peer) = duplex(2048);
+            let (rx, tx) = split(local);
+            let (peer_rx, mut peer_tx) = split(peer);
+            let mut peer_rx = BufReader::new(peer_rx);
+            let host = Host::serve(
+                Process {
+                    child: Some(child),
+                    runtime: Handle::current(),
+                },
+                Wire::new(BufReader::new(rx), tx),
+                actor,
+            );
+            events.recv().await.context("agent did not start")?;
+            let permission = json!({
+                "jsonrpc":"2.0","id":"ask","method":"session/request_permission",
+                "params":{"sessionId":"session","toolCall":{"toolCallId":"edit"},
+                "options":[{"optionId":"yes","kind":"allow_once","name":"Allow"}]}
+            });
+            peer_tx
+                .write_all(format!("{permission}\n").as_bytes())
+                .await?;
+            let event = events
+                .recv()
+                .await
+                .context("permission was not published")?;
+            let keys = event.controls.unwrap().permission_keys.unwrap();
+            let [key] = keys.as_slice() else {
+                panic!("expected one actionable request");
+            };
+            assert!(event.changes.iter().any(|change| {
+                matches!(change, ConversationUpdate::Put { item }
+                    if matches!(item.as_ref(), ConversationItem::Permission {
+                        request_key, outcome: None, ..
+                    } if request_key == key))
+            }));
+            assert!(host.settlement_status().pending);
+            host.dismiss_permissions();
+            assert!(!host.settlement_status().pending);
+            assert!(matches!(
+                host.control(Control::AnswerPermission {
+                    request_key: *key,
+                    option_id: "yes".into(),
+                })
+                .await,
+                Err(ControlError::Conflict(_))
+            ));
+
+            let sent = tokio::spawn(host.control(Control::Prompt("new message".into())));
+            let mut line = String::new();
+            peer_rx.read_line(&mut line).await?;
+            let request: Value = serde_json::from_str(&line)?;
+            // The next wire output is a new prompt, not an answer or a
+            // cancellation. The original connection remains available.
+            assert_eq!(request["method"], "session/prompt");
+            let event = events
+                .recv()
+                .await
+                .context("new prompt was not published")?;
+            event.applied.unwrap().send(()).unwrap();
+            assert!(sent.await?.is_ok());
+            host.close().await
+        })
+        .await?
     }
 }

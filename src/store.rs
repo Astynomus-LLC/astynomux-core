@@ -17,7 +17,7 @@ use crate::transport::{ensure_private_dir, lock_file, open_regular};
 
 const STATE: &str = "state.json";
 const TEMP: &str = "state.json.tmp";
-const VERSION: Version = Version { major: 1, minor: 6 };
+const VERSION: Version = Version { major: 1, minor: 7 };
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Version {

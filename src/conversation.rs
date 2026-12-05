@@ -113,6 +113,10 @@ pub struct ConversationControls {
     pub turn: TurnState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<Arc<ModelState>>,
+    /// Keys that can currently be answered. An empty list explicitly grants
+    /// no authority; an absent list is the legacy controls shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_keys: Option<Vec<u64>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]

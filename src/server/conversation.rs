@@ -15,7 +15,7 @@ use super::{
     Fault, Label, Outcome, Registry, Server, SessionRef, Worktree, launch, stream_changes,
 };
 use crate::acp::{Control, ControlError, Host, HostEvent};
-use crate::conversation::{ConversationControls, ConversationUpdate, Transcript};
+use crate::conversation::{ConversationControls, ConversationUpdate, Transcript, TurnState};
 use crate::protocol::{AcpAdapter, PaneMetadata, PaneMode, Reply, write_reply};
 use crate::{CONTROL_SOCKET_ENV, PaneId, SESSION_ENV, SessionId, Size, agent, worktree};
 
@@ -49,7 +49,10 @@ impl AcpSession {
             controls: Arc::new(
                 host.as_ref()
                     .map(|h| h.initial_controls().clone())
-                    .unwrap_or_default(),
+                    .unwrap_or_else(|| ConversationControls {
+                        permission_keys: Some(Vec::new()),
+                        ..Default::default()
+                    }),
             ),
             host,
             revision: 0,
@@ -74,6 +77,21 @@ impl AcpSession {
         self.host.as_ref().is_some_and(Host::is_running)
     }
 
+    pub(super) fn dismiss_permissions(&mut self) {
+        let Some(host) = &self.host else {
+            return;
+        };
+        host.dismiss_permissions();
+        if self
+            .controls
+            .permission_keys
+            .as_ref()
+            .is_some_and(|keys| !keys.is_empty())
+        {
+            self.set_controls((*self.controls).clone());
+        }
+    }
+
     fn apply(&mut self, change: ConversationUpdate) {
         self.transcript
             .apply(&change)
@@ -86,7 +104,15 @@ impl AcpSession {
         }
     }
 
-    fn set_controls(&mut self, controls: ConversationControls) {
+    fn set_controls(&mut self, mut controls: ConversationControls) {
+        if let Some(keys) = &mut controls.permission_keys {
+            if let Some(host) = &self.host {
+                host.retain_live_permissions(keys);
+            }
+            if keys.is_empty() && controls.turn == TurnState::AwaitingPermission {
+                controls.turn = TurnState::Ready;
+            }
+        }
         if *self.controls != controls {
             self.controls = Arc::new(controls);
             let _ = self.changes.send(Change::Controls(self.controls.clone()));
@@ -102,15 +128,66 @@ impl Registry {
                 Ok(s)
             }
             SessionRef::Terminal(s) => {
-                if let Some(id) = pane
-                    && s.pane(PaneId(id)).is_none()
-                {
-                    return Err(Fault::missing("pane", id));
+                let id = pane.map_or_else(|| s.focused(), PaneId);
+                if s.pane(id).is_none() {
+                    return Err(Fault::missing("pane", id.0));
                 }
-                Err(Fault::invalid(anyhow!(
-                    "operation requires a conversation pane"
-                )))
+                self.foregrounds
+                    .get(&id)
+                    .and_then(super::Foreground::conversation)
+                    .ok_or_else(|| {
+                        Fault::invalid(anyhow!("operation requires a conversation pane"))
+                    })
             }
+        }
+    }
+
+    pub(super) fn apply_acp_event(&mut self, id: SessionId, pane: PaneId, event: HostEvent) {
+        let session = self
+            .acp_sessions
+            .get_mut(&id)
+            .or_else(|| {
+                self.foregrounds
+                    .get_mut(&pane)
+                    .and_then(super::Foreground::conversation_mut)
+            })
+            .expect("current ACP generation");
+        let active = !event.changes.is_empty()
+            || (matches!(
+                session.controls.turn,
+                TurnState::Running { .. } | TurnState::Cancelling { .. }
+            ) && event.controls.as_ref().is_some_and(|controls| {
+                !matches!(
+                    controls.turn,
+                    TurnState::Running { .. } | TurnState::Cancelling { .. }
+                )
+            }));
+        for change in event.changes {
+            session.apply(change);
+        }
+        if let Some(controls) = event.controls {
+            session.set_controls(controls);
+        }
+        let needs_input = session
+            .controls
+            .permission_keys
+            .as_ref()
+            .is_some_and(|keys| !keys.is_empty());
+        if let Some(observation) = event.observation {
+            self.agents.publish_acp(pane, observation);
+        }
+        if needs_input {
+            // If a new approval arrived as the session was settling, do not
+            // strand it behind the Settled header.
+            if let Err(e) = self.note_activity(id) {
+                eprintln!("reactivate session {} for approval: {e:#}", id.0);
+            }
+        } else if active {
+            self.record_activity(id);
+        }
+        // Publish before acknowledging the control, including on a fresh subscription.
+        if let Some(applied) = event.applied {
+            let _ = applied.send(());
         }
     }
 }
@@ -132,6 +209,10 @@ impl Server {
             command.env_remove(key);
         }
         if let Some(tree) = tree {
+            anyhow::ensure!(
+                !tree.removed,
+                "this session's worktree was cleaned up; its branch and history remain"
+            );
             worktree::configure_child(&tree.path, &tree.branch, |key| {
                 command.env_remove(key);
             })
@@ -197,6 +278,7 @@ impl Server {
                 worktree: tree,
                 created_at_ms,
                 helper: None,
+                settlement: Default::default(),
             },
         );
         self.install_acp(
@@ -232,6 +314,7 @@ impl Server {
             AcpSession::new(metadata, size, Transcript::default(), Some(host)),
             events,
         );
+        r.note_activity(id)?;
         Ok(Reply::Ok)
     }
 
@@ -260,21 +343,7 @@ impl Server {
                     if !r.agents.current(pane, generation) {
                         break;
                     }
-                    let session = r.acp_sessions.get_mut(&id).expect("current ACP generation");
-                    for change in event.changes {
-                        session.apply(change);
-                    }
-                    if let Some(controls) = event.controls {
-                        session.set_controls(controls);
-                    }
-                    if let Some(observation) = event.observation {
-                        r.agents.publish(pane, observation);
-                    }
-                    // A successful control followed by a fresh subscription must
-                    // never return the pre-decision snapshot.
-                    if let Some(applied) = event.applied {
-                        let _ = applied.send(());
-                    }
+                    r.apply_acp_event(id, pane, event);
                 }
             }),
         );
@@ -284,6 +353,7 @@ impl Server {
         &self,
         session: u64,
         pane: Option<u64>,
+        launch: Option<u64>,
         control: Control,
     ) -> Outcome<Reply> {
         if matches!(&control, Control::Prompt(text) if text.trim().is_empty() || text.contains('\0'))
@@ -294,6 +364,12 @@ impl Server {
         }
         let send = {
             let r = self.registry.lock().await;
+            if let Some(launch) = launch {
+                let (pane, _) = r.pane(session, pane)?;
+                if !r.foregrounds.get(&pane).is_some_and(|f| f.id() == launch) {
+                    return Err(Fault::invalid(anyhow!("not the active foreground launch")));
+                }
+            }
             let host = r
                 .conversation(session, pane)?
                 .host

@@ -5,12 +5,15 @@
 mod agents;
 mod checkpoint;
 mod conversation;
+pub(crate) mod foreground;
 mod handoff;
 mod launch;
 mod log;
 mod mailbox;
 mod orchestration;
+mod pull_request;
 mod scheduler;
+mod settlement;
 
 use std::collections::BTreeMap;
 use std::io;
@@ -26,7 +29,7 @@ use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinSet;
 
 use crate::acp::Control;
-use crate::config::Config;
+use crate::config::{Config, SettlingRules};
 use crate::protocol::{
     FrameCursor, HelperLink, PaneInfo, Reply, Request, SessionDetails, SessionInfo, read_request,
     write_reply,
@@ -37,6 +40,7 @@ use crate::transport;
 use agents::{Agents, Binding};
 use checkpoint::{Snapshot, Trigger, Writer};
 use conversation::AcpSession;
+use foreground::{Foreground, Invocation};
 use orchestration::SessionLaunch;
 
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(2);
@@ -48,6 +52,8 @@ struct Worktree {
     // Original task fork, including across handoffs. Unknown in 1.1/1.2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    removed: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -58,17 +64,22 @@ struct Label {
     created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     helper: Option<HelperLink>,
+    #[serde(default, skip_serializing_if = "settlement::State::is_default")]
+    settlement: settlement::State,
 }
 
 struct Registry {
     sessions: Sessions,
     acp_sessions: BTreeMap<SessionId, AcpSession>,
+    foregrounds: BTreeMap<PaneId, Foreground>,
+    native_ui: bool,
     // Presentation metadata shared by terminal and conversation sessions.
     labels: BTreeMap<SessionId, Label>,
     agents: Agents,
     mailboxes: mailbox::Mailboxes,
     schedule_cursors: BTreeMap<String, scheduler::Cursor>,
     topology: u64,
+    settling_rules: SettlingRules,
 }
 
 impl From<Sessions> for Registry {
@@ -76,11 +87,14 @@ impl From<Sessions> for Registry {
         Self {
             sessions,
             acp_sessions: BTreeMap::new(),
+            foregrounds: BTreeMap::new(),
+            native_ui: false,
             labels: BTreeMap::new(),
             agents: Agents::default(),
             mailboxes: mailbox::Mailboxes::default(),
             schedule_cursors: BTreeMap::new(),
             topology: 0,
+            settling_rules: SettlingRules::default(),
         }
     }
 }
@@ -89,11 +103,17 @@ struct Server {
     registry: Mutex<Registry>,
     data_dir: PathBuf,
     socket_path: PathBuf,
+    intercept_harnesses: String,
     harnesses: BTreeMap<String, Vec<String>>,
     schedules: Arc<[Schedule]>,
     // Serialize the name check and creation without blocking the registry
     // (including detach, input and list) on an external Git checkout.
     creating: Mutex<()>,
+    // Serialize cleanup with session transitions and process reaps.
+    // When both gates are needed, acquire creating before settling.
+    settling: Mutex<()>,
+    config_path: PathBuf,
+    pr_changed: tokio::sync::Notify,
 }
 
 #[derive(Debug)]
@@ -222,8 +242,13 @@ impl Registry {
             id: id.0,
             name: label.name.clone(),
             pane: pane.0,
-            worktree: label.worktree.as_ref().map(|tree| tree.path.clone()),
+            worktree: label
+                .worktree
+                .as_ref()
+                .filter(|tree| !tree.removed)
+                .map(|tree| tree.path.clone()),
             running: Some(running),
+            settlement: label.settlement.view(),
         }
     }
 
@@ -236,6 +261,7 @@ impl Registry {
                 vec![PaneInfo {
                     metadata: acp.metadata.clone(),
                     running: acp.is_running(),
+                    foreground: None,
                     agent: self.agents.last(acp.pane()),
                 }],
             ),
@@ -248,6 +274,7 @@ impl Registry {
                         Ok(PaneInfo {
                             metadata: launch::metadata(id, p, self.agents.adapter(id))?,
                             agent: self.agents.last(id),
+                            foreground: self.foregrounds.get(&id).and_then(Foreground::visible),
                             running: p.is_running(),
                         })
                     })
@@ -263,6 +290,7 @@ impl Registry {
             layout,
             helper: label.helper,
             panes,
+            linked_pull_request: label.settlement.pull_request.clone(),
         })
     }
 
@@ -275,23 +303,31 @@ impl Registry {
             .ok_or_else(|| Fault::missing("session", id.0))?;
         self.mailboxes.remove(id);
         self.topology += 1;
+        let mut foregrounds = Vec::new();
         let (pty, acp) = if let Some(acp) = self.acp_sessions.remove(&id) {
             self.agents.remove(acp.pane());
             (None, acp.host)
         } else {
             for &(pane, _) in self.sessions.get(id).unwrap().rectangles() {
                 self.agents.remove(pane);
+                if let Some(launch) = self.foregrounds.remove(&pane) {
+                    foregrounds.push(launch);
+                }
             }
             (Some(self.sessions.kill(id)), None)
         };
         Ok(async move {
+            let mut result = Ok(());
+            for launch in foregrounds {
+                result = result.and(launch.close().await);
+            }
             if let Some(close) = pty {
-                close.await?;
+                result = result.and(close.await);
             }
             if let Some(host) = acp {
-                host.close().await?;
+                result = result.and(host.close().await);
             }
-            Ok(())
+            result
         })
     }
 }
@@ -302,14 +338,86 @@ impl Server {
             registry: Mutex::new(registry.into()),
             data_dir,
             socket_path,
+            intercept_harnesses: String::new(),
             harnesses: BTreeMap::new(),
             schedules: Arc::default(),
             creating: Mutex::new(()),
+            settling: Mutex::new(()),
+            config_path: PathBuf::new(),
+            pr_changed: tokio::sync::Notify::new(),
         }
     }
 
     async fn control(self: &Arc<Self>, request: Request) -> Outcome<Reply> {
         match request {
+            Request::SetSettled { session, settled } => {
+                self.set_session_settled(SessionId(session), settled).await
+            }
+            Request::UndoSettlement { session, token } => {
+                self.undo_session_settlement(SessionId(session), token)
+                    .await
+            }
+            Request::SetPinned { session, pinned } => {
+                self.set_pinned(SessionId(session), pinned).await
+            }
+            Request::SetAutoSettleDisabled { session, disabled } => {
+                self.set_auto_settle_disabled(SessionId(session), disabled)
+                    .await
+            }
+            Request::SetStopOnSettle {
+                session,
+                pane,
+                enabled,
+            } => {
+                self.set_stop_on_settle(SessionId(session), pane, enabled)
+                    .await
+            }
+            Request::GetSettlingRules => Ok(Reply::SettlingRules {
+                rules: self.registry.lock().await.settling_rules,
+            }),
+            Request::SetSettlingRules { rules } => self.set_settling_rules(rules).await,
+            Request::LinkPullRequest { session, link } => {
+                self.link_pull_request(SessionId(session), link).await
+            }
+            Request::SetNativeUi { enabled } => {
+                self.registry.lock().await.native_ui = enabled;
+                Ok(Reply::Ok)
+            }
+            Request::CloseForeground {
+                session,
+                pane,
+                launch,
+            } => {
+                let _settling = self.settling.lock().await;
+                self.close_foreground(SessionId(session), PaneId(pane), launch)
+                    .await?;
+                Ok(Reply::Ok)
+            }
+            Request::ForegroundInput {
+                session,
+                pane,
+                launch,
+                input,
+            } => {
+                let write = {
+                    let r = self.registry.lock().await;
+                    let id = PaneId(pane);
+                    r.pane(session, Some(pane))?;
+                    let p = r
+                        .foregrounds
+                        .get(&id)
+                        .filter(|f| f.id() == launch)
+                        .and_then(Foreground::terminal)
+                        .ok_or_else(|| Fault::invalid(anyhow!("not the active terminal launch")))?;
+                    p.write_owned(input.into_bytes(|| p.with_terminal(Terminal::modes)))
+                };
+                write.await?;
+                self.registry
+                    .lock()
+                    .await
+                    .note_activity(SessionId(session))?;
+                Ok(Reply::Ok)
+            }
             Request::List => {
                 let r = self.registry.lock().await;
                 Ok(Reply::Sessions {
@@ -365,8 +473,18 @@ impl Server {
             Request::Prompt {
                 session,
                 pane,
+                launch,
                 text,
-            } => self.acp_control(session, pane, Control::Prompt(text)).await,
+            } => {
+                let result = self
+                    .acp_control(session, pane, launch, Control::Prompt(text))
+                    .await?;
+                self.registry
+                    .lock()
+                    .await
+                    .note_activity(SessionId(session))?;
+                Ok(result)
+            }
             Request::AnswerPermission {
                 session,
                 pane,
@@ -376,6 +494,7 @@ impl Server {
                 self.acp_control(
                     session,
                     pane,
+                    None,
                     Control::AnswerPermission {
                         request_key,
                         option_id,
@@ -388,15 +507,16 @@ impl Server {
                 pane,
                 turn_id,
             } => {
-                self.acp_control(session, pane, Control::CancelTurn { turn_id })
+                self.acp_control(session, pane, None, Control::CancelTurn { turn_id })
                     .await
             }
             Request::SetModel {
                 session,
                 pane,
+                launch,
                 model_id,
             } => {
-                self.acp_control(session, pane, Control::SetModel { model_id })
+                self.acp_control(session, pane, launch, Control::SetModel { model_id })
                     .await
             }
             Request::Split {
@@ -410,6 +530,7 @@ impl Server {
                 launch::validate_argv(&command).map_err(Fault::invalid)?;
                 let binding = Binding::prepare(adapter)?;
                 let id = SessionId(session);
+                let _creating = self.creating.lock().await;
                 let (target, cwd, tree) = {
                     let r = self.registry.lock().await;
                     let (target, p) = r.pane(session, pane)?;
@@ -433,12 +554,15 @@ impl Server {
                     .await?;
                 r.topology += 1;
                 self.activate(&mut r, id, child, binding);
+                r.fit_foregrounds(id)?;
+                r.note_activity(id)?;
                 Ok(Reply::Created {
                     session: r.info(id),
                 })
             }
             Request::ClosePane { session, pane } => {
                 let id = SessionId(session);
+                let _settling = self.settling.lock().await;
                 let close = {
                     let mut r = self.registry.lock().await;
                     if let Some(acp) = r.acp_sessions.get(&id) {
@@ -449,9 +573,13 @@ impl Server {
                         return Ok(Reply::Ok);
                     }
                     let (target, _) = r.pane(session, pane)?;
+                    r.require_shell(target)?;
                     let release = r.sessions.close_pane(id, target);
                     if r.sessions.get(id).and_then(|s| s.pane(target)).is_none() {
                         r.agents.remove(target);
+                        if let Some(label) = r.labels.get_mut(&id) {
+                            label.settlement.stop_on_settle.remove(&target);
+                        }
                         if let Some(label) = r.labels.get_mut(&id)
                             && label.helper.is_some_and(|link| link.pane == target.0)
                         {
@@ -463,6 +591,7 @@ impl Server {
                         r.mailboxes.remove(id);
                     }
                     r.topology += 1;
+                    r.fit_foregrounds(id)?;
                     release
                 };
                 close.await?;
@@ -470,13 +599,17 @@ impl Server {
             }
             Request::Respawn { session, pane } => {
                 let id = SessionId(session);
-                let (target, command, cwd, tree, adapter) = {
+                {
                     let r = self.registry.lock().await;
                     if let Some(acp) = r.acp_sessions.get(&id) {
                         acp.target(pane)?;
                         drop(r);
                         return self.respawn_acp(id).await;
                     }
+                }
+                let _creating = self.creating.lock().await;
+                let (target, command, cwd, tree, adapter) = {
+                    let r = self.registry.lock().await;
                     let (target, p) = r.pane(session, pane)?;
                     if p.is_running() {
                         return Err(Fault {
@@ -499,6 +632,7 @@ impl Server {
                 self.identify_child(id, &mut command);
                 let mut r = self.registry.lock().await;
                 let (_, p) = r.pane(session, Some(target.0))?;
+                r.require_shell(target)?;
                 if p.is_running() {
                     return Err(Fault {
                         code: "conflict",
@@ -512,9 +646,11 @@ impl Server {
                     .await?;
                 r.topology += 1;
                 self.activate(&mut r, id, target, binding);
+                r.note_activity(id)?;
                 Ok(Reply::Ok)
             }
             Request::Kill { session } => {
+                let _settling = self.settling.lock().await;
                 let close = self
                     .registry
                     .lock()
@@ -530,11 +666,16 @@ impl Server {
             } => {
                 let write = {
                     let r = self.registry.lock().await;
-                    let (_, pane) = r.pane(session, pane)?;
+                    let (id, pane) = r.pane(session, pane)?;
+                    r.require_shell(id)?;
                     let bytes = input.into_bytes(|| pane.with_terminal(Terminal::modes));
                     pane.write_owned(bytes)
                 };
                 write.await?;
+                self.registry
+                    .lock()
+                    .await
+                    .note_activity(SessionId(session))?;
                 Ok(Reply::Ok)
             }
             Request::TreeInput {
@@ -546,11 +687,15 @@ impl Server {
             } => {
                 let write = {
                     let r = self.registry.lock().await;
-                    let (_, pane) = r.pane(session, Some(pane))?;
+                    let (_, pane) = r.display_terminal(session, Some(pane))?;
                     pane.write_tree_input(tree_id, node, &input)
                         .map_err(Fault::invalid)?
                 };
                 write.await?;
+                self.registry
+                    .lock()
+                    .await
+                    .note_activity(SessionId(session))?;
                 Ok(Reply::Ok)
             }
             Request::Resize {
@@ -573,14 +718,16 @@ impl Server {
                     .unwrap()
                     .resize_pane(pane, size)?;
                 r.topology += 1;
+                r.fit_foregrounds(SessionId(session))?;
                 Ok(Reply::Ok)
             }
             Request::Observe { run, observation } => {
-                self.registry
-                    .lock()
-                    .await
-                    .agents
-                    .report(&run, observation)?;
+                let mut r = self.registry.lock().await;
+                let pane = r.agents.route(&run)?;
+                r.agents.report(&run, observation)?;
+                if let Some(event) = r.agents.last(pane) {
+                    r.record_activity(SessionId(event.session));
+                }
                 Ok(Reply::Ok)
             }
             Request::FollowLog { run, path } => self.follow(run, path).await,
@@ -610,6 +757,7 @@ impl Server {
                 "detach must be sent on an attached connection"
             ))),
             Request::Attach { .. }
+            | Request::LaunchHarness { .. }
             | Request::Subscribe
             | Request::SubscribeConversation { .. }
             | Request::SubscribeTree { .. }
@@ -627,6 +775,23 @@ impl Server {
         let (read, mut write) = tokio::io::split(stream);
         let mut read = BufReader::new(read);
         let reply = match read_request(&mut read).await {
+            Ok(Some(Request::LaunchHarness {
+                token,
+                harness,
+                executable,
+                cwd,
+                env,
+            })) => {
+                let command = Invocation {
+                    harness,
+                    executable,
+                    cwd,
+                    env,
+                };
+                return self
+                    .launch_lease(token, command, &mut read, &mut write)
+                    .await;
+            }
             Ok(Some(Request::Attach {
                 session,
                 pane,
@@ -665,6 +830,15 @@ impl Server {
                         | Request::ClosePane { .. }
                         | Request::Resize { .. }
                         | Request::Respawn { .. }
+                        | Request::SetSettled { .. }
+                        | Request::UndoSettlement { .. }
+                        | Request::SetPinned { .. }
+                        | Request::SetAutoSettleDisabled { .. }
+                        | Request::SetStopOnSettle { .. }
+                        | Request::LinkPullRequest { .. }
+                        | Request::SendMessage { .. }
+                        | Request::HelperReport { .. }
+                        | Request::Prompt { .. }
                 );
                 let result = self.control(req).await;
                 // Even an unsuccessful reap may have removed a session. Publish
@@ -714,7 +888,7 @@ impl Server {
             .registry
             .lock()
             .await
-            .pane(session, pane)
+            .display_terminal(session, pane)
             .map(|(id, p)| (id.0, p.screen().tree_cut()));
         let (pane, (revision, tree, changes)) = match cut {
             Ok(cut) => cut,
@@ -755,7 +929,7 @@ impl Server {
             .registry
             .lock()
             .await
-            .pane(session, pane)
+            .display_terminal(session, pane)
             .map(|(id, p)| (id, p.view()));
         let (id, mut view) = match subscription {
             Ok(view) => view,
@@ -843,20 +1017,24 @@ pub async fn run(config: Config, shutdown: impl Future<Output = io::Result<()>>)
     let empty = Sessions::with_scrollback_limit(config.scrollback_lines)?;
     let store = Store::open(&config.data_dir)?;
     store.check_socket_path(&config.socket_path)?;
-    let registry = match store.load(|s: Snapshot| s.restore(config.scrollback_lines))? {
+    let mut registry = match store.load(|s: Snapshot| s.restore(config.scrollback_lines))? {
         Some(registry) => registry,
         None => Registry::from(empty),
     };
+    registry.settling_rules = config.settling;
     let listener = transport::Listener::bind_daemon(&config.socket_path)
         .await
         .with_context(|| format!("listen on {}", config.socket_path.display()))?;
     let server = Arc::new(Server {
+        intercept_harnesses: config.intercept_harnesses.join(" "),
         harnesses: config.harnesses,
         schedules: config.schedules.into(),
+        config_path: config.config_path,
         ..Server::new(config.data_dir, config.socket_path, registry)
     });
     let writer = Writer::new(store);
     let scheduler = scheduler::Scheduler::start(Arc::clone(&server), Arc::clone(&writer)).await?;
+    let (stop_settling, settling_tasks) = settlement::start(&server, &writer);
     eprintln!("listening on {}", server.socket_path.display());
     let mut clients = JoinSet::new();
     let result = {
@@ -901,6 +1079,8 @@ pub async fn run(config: Config, shutdown: impl Future<Output = io::Result<()>>)
             }
         }
     };
+    let _ = stop_settling.send(());
+    let result = result.and(settling_tasks.await.context("settlement tasks"));
     clients.shutdown().await;
     let result = result.and(scheduler.stop().await);
     // No clients can now mutate the registry. Save the final grids BEFORE

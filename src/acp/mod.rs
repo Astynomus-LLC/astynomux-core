@@ -9,7 +9,15 @@ mod models;
 mod normalize;
 mod rpc;
 
-use std::{future::Future, io, path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    future::Future,
+    io,
+    path::Path,
+    process::Stdio,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
@@ -68,10 +76,24 @@ struct Envelope {
     permit: Option<OwnedSemaphorePermit>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SettlementStatus {
+    pub working: bool,
+    pub pending: bool,
+}
+
+#[derive(Default)]
+struct Live {
+    permission_keys: Vec<u64>,
+    standalone_tools: HashSet<String>,
+    handling_request: bool,
+}
+
 pub(crate) struct Host {
     commands: mpsc::Sender<Envelope>,
     initial: ConversationControls,
     permit: Arc<Semaphore>,
+    live: Arc<Mutex<Live>>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<Result<()>>,
 }
@@ -135,11 +157,13 @@ impl Host {
         let (commands, inbox) = mpsc::channel(1);
         let initial = actor.controls();
         let (stop, stopped) = oneshot::channel();
+        let live = actor.live.clone();
         let task = tokio::spawn(supervise(process, wire, actor, inbox, stopped));
         Self {
             commands,
             initial,
             permit: Arc::new(Semaphore::new(1)),
+            live,
             stop,
             task,
         }
@@ -149,6 +173,35 @@ impl Host {
         // Do not admit respawn while the old primary is being reaped or a
         // host file operation is still finishing in its workspace.
         !self.task.is_finished()
+    }
+
+    pub(crate) fn settlement_status(&self) -> SettlementStatus {
+        if !self.is_running() {
+            return SettlementStatus::default();
+        }
+        let live = self.live.lock().unwrap();
+        SettlementStatus {
+            working: self.permit.available_permits() == 0
+                || live.handling_request
+                || !live.standalone_tools.is_empty(),
+            pending: !live.permission_keys.is_empty(),
+        }
+    }
+
+    /// Revoke local authority immediately, even if the actor is blocked on
+    /// I/O or publishing an older cut. This never writes to the agent.
+    pub(crate) fn dismiss_permissions(&self) -> bool {
+        let mut live = self.live.lock().unwrap();
+        let dismissed = !live.permission_keys.is_empty();
+        live.permission_keys.clear();
+        dismissed
+    }
+
+    pub(crate) fn retain_live_permissions(&self, keys: &mut Vec<u64>) {
+        if !keys.is_empty() {
+            let live = self.live.lock().unwrap();
+            keys.retain(|key| live.permission_keys.contains(key));
+        }
     }
 
     pub(crate) fn initial_controls(&self) -> &ConversationControls {
@@ -252,6 +305,7 @@ struct Actor {
     models: Models,
     next_id: u64,
     permissions: Vec<PendingPermission>,
+    live: Arc<Mutex<Live>>,
     fs_worker: Option<JoinHandle<Result<fs::Reply>>>,
     events: mpsc::Sender<HostEvent>,
 }
@@ -306,6 +360,7 @@ async fn supervise(
     }
     if let Some(failed) = report_failure {
         actor.turn = TurnState::Stopped;
+        actor.live().permission_keys.clear();
         let event = HostEvent {
             observation: failed
                 .then(|| Observation::reason(AgentState::Error, "ACP connection failed")),
@@ -336,21 +391,32 @@ impl Actor {
             models,
             next_id: 2,
             permissions: Vec::new(),
+            live: Arc::default(),
             fs_worker: None,
             events,
         };
         (actor, updates)
     }
 
+    fn live(&self) -> MutexGuard<'_, Live> {
+        self.live.lock().unwrap()
+    }
+
+    fn has_permissions(&self) -> bool {
+        !self.live().permission_keys.is_empty()
+    }
+
     fn controls(&self) -> ConversationControls {
+        let live = self.live();
         ConversationControls {
             turn: match self.turn {
-                TurnState::Ready | TurnState::Interrupted if !self.permissions.is_empty() => {
+                TurnState::Ready | TurnState::Interrupted if !live.permission_keys.is_empty() => {
                     TurnState::AwaitingPermission
                 }
                 turn => turn,
             },
             model: self.models.offer.as_ref().map(|o| o.state.clone()),
+            permission_keys: Some(live.permission_keys.clone()),
         }
     }
 
@@ -412,7 +478,7 @@ impl Actor {
                         self.receive(wire, message).await?;
                     },
                     None => {
-                        ensure!(self.in_flight.is_none() && self.permissions.is_empty(), "agent exited during ACP request");
+                        ensure!(self.in_flight.is_none() && !self.has_permissions(), "agent exited during ACP request");
                         return Ok(());
                     }
                 },
@@ -505,13 +571,34 @@ impl Actor {
                 }
                 // Ongoing execution is direct evidence of work, even between
                 // prompts. Parallel tools never imply a dialog was answered.
-                let working = self.permissions.is_empty()
-                    && !matches!(self.turn, TurnState::Cancelling { .. })
-                    && matches!(
-                        update["sessionUpdate"].as_str(),
-                        Some("tool_call" | "tool_call_update")
-                    )
-                    && update["status"].as_str() == Some("in_progress");
+                let tool = matches!(
+                    update["sessionUpdate"].as_str(),
+                    Some("tool_call" | "tool_call_update")
+                );
+                let status = update["status"].as_str();
+                if tool && let Some(id) = update["toolCallId"].as_str() {
+                    match status {
+                        Some("pending" | "in_progress")
+                            if !matches!(
+                                self.in_flight.as_ref().map(|f| &f.kind),
+                                Some(RequestKind::Prompt)
+                            ) =>
+                        {
+                            let mut live = self.live();
+                            if !live.standalone_tools.contains(id) {
+                                live.standalone_tools.insert(id.to_owned());
+                            }
+                        }
+                        Some("completed" | "failed") => {
+                            self.live().standalone_tools.remove(id);
+                        }
+                        _ => {}
+                    }
+                }
+                let working = tool
+                    && status == Some("in_progress")
+                    && !self.has_permissions()
+                    && !matches!(self.turn, TurnState::Cancelling { .. });
                 let changes = self.normalizer.update(update)?;
                 self.emit(HostEvent {
                     changes,
@@ -551,7 +638,10 @@ impl Actor {
                 let Ok(request) = parsed else {
                     return wire.error(&id, -32602, "Invalid file parameters").await;
                 };
-                self.file_request(wire, &id, request).await
+                self.live().handling_request = true;
+                let result = self.file_request(wire, &id, request).await;
+                self.live().handling_request = false;
+                result
             }
         }
     }

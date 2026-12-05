@@ -89,6 +89,14 @@ impl Snapshot {
                     );
                 }
             }
+            saved
+                .label
+                .settlement
+                .validate(saved.label.worktree.is_some(), |id| {
+                    saved.panes.iter().any(|pane| {
+                        pane.metadata.id == id.0 && pane.metadata.mode == PaneMode::Terminal
+                    })
+                })?;
             if let Some(helper) = &saved.label.helper {
                 ensure!(
                     helper.coordinator > 0 && helper.coordinator < saved.id,

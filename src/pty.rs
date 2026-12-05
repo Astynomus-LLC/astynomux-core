@@ -13,6 +13,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak, mpsc as std_mpsc};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
@@ -64,6 +65,7 @@ type Ack = oneshot::Sender<Result<()>>;
 struct Input {
     bytes: Vec<u8>,
     ack: Option<Ack>,
+    shell_input: Option<ShellInput>,
 }
 
 enum Control {
@@ -187,15 +189,83 @@ impl Screen {
     }
 }
 
+/// Only an integrated shell can assert a primary prompt with no jobs. The
+/// generation token is kept by the shell, not exported to its commands.
+struct ShellPrompt {
+    marker: Box<[u8]>,
+    matched: usize,
+    pending_input: usize,
+    idle: bool,
+    last_prompt_at_ms: Option<u64>,
+}
+
+impl ShellPrompt {
+    fn new(token: &str) -> Self {
+        Self {
+            marker: format!("\x1b]777;astynomux;{token}\x07")
+                .into_bytes()
+                .into_boxed_slice(),
+            matched: 0,
+            pending_input: 0,
+            idle: false,
+            last_prompt_at_ms: None,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.pending_input != 0 {
+            return;
+        }
+        for &byte in bytes {
+            if byte == self.marker[self.matched] {
+                self.matched += 1;
+                if self.matched == self.marker.len() {
+                    self.idle = true;
+                    self.last_prompt_at_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .ok()
+                        .and_then(|now| now.as_millis().try_into().ok());
+                    self.matched = 0;
+                }
+            } else {
+                self.matched = usize::from(byte == self.marker[0]);
+            }
+        }
+    }
+}
+
+struct ShellInput(Arc<PtyScreen>);
+
+impl Drop for ShellInput {
+    fn drop(&mut self) {
+        self.0
+            .shell_prompt
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .pending_input -= 1;
+    }
+}
+
 // The live I/O error lane is separate from the grid: an offline screen
 // has no channels to workers, process owner, or invented completion.
 struct PtyScreen {
     grid: Arc<Screen>,
     control: std_mpsc::Sender<Control>,
     reply_failed: AtomicBool,
+    shell_prompt: Option<Mutex<ShellPrompt>>,
 }
 
 impl PtyScreen {
+    fn shell_input(self: &Arc<Self>) -> Option<ShellInput> {
+        let mut prompt = self.shell_prompt.as_ref()?.lock().unwrap();
+        prompt.pending_input += 1;
+        prompt.matched = 0;
+        prompt.idle = false;
+        Some(ShellInput(self.clone()))
+    }
+
     fn failed_reply(&self) {
         if !self.reply_failed.swap(true, Ordering::Relaxed) {
             let _ = self.control.send(Control::FailedReply);
@@ -203,6 +273,9 @@ impl PtyScreen {
     }
 
     fn feed(&self, bytes: &[u8], input: &mpsc::Sender<Input>) {
+        if let Some(prompt) = &self.shell_prompt {
+            prompt.lock().unwrap().feed(bytes);
+        }
         let mut state = self.grid.lock();
         let ScreenState { terminal, tree, .. } = &mut *state;
         let vt = tree.feed(bytes, terminal);
@@ -215,6 +288,7 @@ impl PtyScreen {
                 .try_send(Input {
                     bytes: replies,
                     ack: None,
+                    shell_input: None,
                 })
                 .is_ok();
         if vt {
@@ -287,6 +361,7 @@ impl Output {
 
 impl Input {
     fn finish(self, result: io::Result<()>, screen: &PtyScreen) {
+        drop(self.shell_input);
         if let Some(ack) = self.ack {
             let _ = ack.send(result.context("write PTY input"));
         } else if result.is_err() {
@@ -302,20 +377,39 @@ type Process = Box<dyn Child + Send + Sync>;
 // The I/O workers own Screen, not Window: they never keep the master alive.
 struct Window {
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    child_pid: Option<u32>,
     screen: Arc<PtyScreen>,
     input: mpsc::WeakSender<Input>,
 }
 
 impl Window {
+    fn is_idle_shell(&self) -> bool {
+        let (Some(prompt), Some(pid)) = (&self.screen.shell_prompt, self.child_pid) else {
+            return false;
+        };
+        let prompt = prompt.lock().unwrap();
+        prompt.idle
+            && self
+                .master
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|master| platform::shell_controls_terminal(&**master, pid))
+    }
+
     fn resize(&self, size: Size) -> Result<()> {
         self.screen.grid.resize(size, |tree| {
             if let Some(master) = self.master.lock().unwrap().as_ref() {
                 master.resize(winsize(size))?;
                 if let Some(bytes) = tree.resize(size.cols()) {
-                    let queued = self
-                        .input
-                        .upgrade()
-                        .is_some_and(|tx| tx.try_send(Input { bytes, ack: None }).is_ok());
+                    let queued = self.input.upgrade().is_some_and(|tx| {
+                        tx.try_send(Input {
+                            bytes,
+                            ack: None,
+                            shell_input: None,
+                        })
+                        .is_ok()
+                    });
                     if !queued {
                         self.screen.failed_reply();
                     }
@@ -383,11 +477,21 @@ impl Pty {
     }
 
     fn open(
-        command: CommandBuilder,
+        mut command: CommandBuilder,
         size: Size,
         history_limit: usize,
         tsp: bool,
     ) -> Result<(Self, Owner)> {
+        crate::intercept::before_spawn(&mut command)?;
+        let shell_prompt = if cfg!(unix) {
+            command
+                .get_env(crate::intercept::TOKEN_ENV)
+                .and_then(|token| token.to_str())
+                .map(ShellPrompt::new)
+                .map(Mutex::new)
+        } else {
+            None
+        };
         let pair = native_pty_system()
             .openpty(winsize(size))
             .context("open PTY")?;
@@ -399,6 +503,7 @@ impl Pty {
             grid: Screen::new(Terminal::with_history_limit(size, history_limit), tsp),
             control: control.clone(),
             reply_failed: AtomicBool::new(false),
+            shell_prompt,
         });
         let output = Output {
             screen: screen.clone(),
@@ -425,6 +530,7 @@ impl Pty {
         };
         let window = Arc::new(Window {
             master: Mutex::new(Some(pair.master)),
+            child_pid: child.process_id(),
             input: input.downgrade(),
             screen,
         });
@@ -463,8 +569,32 @@ impl Pty {
         &self.window.screen.grid
     }
 
+    pub(crate) fn exit_notice(&self) -> impl Future<Output = Result<ExitStatus>> + Send + use<> {
+        let exited = self.exited.clone();
+        async move { completed(&exited).await }
+    }
+
     pub(crate) fn is_running(&self) -> bool {
         self.exited.borrow().is_none()
+    }
+
+    pub(crate) fn has_live_terminal(&self) -> bool {
+        // Each lane closes only after its own handle has been released.
+        self.exited.has_changed().is_ok() || self.drained.has_changed().is_ok()
+    }
+
+    pub(crate) fn is_idle_shell(&self) -> bool {
+        self.is_running() && self.window.is_idle_shell()
+    }
+
+    pub(crate) fn last_shell_prompt_at_ms(&self) -> Option<u64> {
+        self.window
+            .screen
+            .shell_prompt
+            .as_ref()?
+            .lock()
+            .unwrap()
+            .last_prompt_at_ms
     }
 
     pub fn take_graphics(&self) -> Vec<Vec<u8>> {
@@ -494,6 +624,7 @@ impl Pty {
             .try_send(Input {
                 bytes,
                 ack: Some(ack),
+                shell_input: self.window.screen.shell_input(),
             })
             .map_err(|_| anyhow!("PTY input full or closed"))?;
         Ok(async move { result.await.context("PTY input closed during write")? })
@@ -503,9 +634,11 @@ impl Pty {
         &self,
         bytes: B,
     ) -> impl Future<Output = Result<()>> + use<B> {
-        let input = self.is_running().then(|| self.input.clone());
+        let input = self
+            .is_running()
+            .then(|| (self.input.clone(), self.window.screen.shell_input()));
         async move {
-            let input = input.context("PTY child has exited")?;
+            let (input, shell_input) = input.context("PTY child has exited")?;
             let sender = input.upgrade().context("PTY input closed")?;
             let slot = sender
                 .reserve_owned()
@@ -515,6 +648,7 @@ impl Pty {
             slot.send(Input {
                 bytes: bytes.into(),
                 ack: Some(ack),
+                shell_input,
             });
             result.await.context("PTY input closed during write")?
         }
@@ -585,8 +719,8 @@ impl Pty {
                     .map(drop)
                     .map_err(anyhow::Error::msg)
             };
-            let (reaped, released) = tokio::join!(owner, reader.stop());
-            reaped.and(released)
+            let reaped = owner.await;
+            reaped.and(reader.stop().await)
         }
     }
 }

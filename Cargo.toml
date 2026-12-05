@@ -19,8 +19,10 @@ png = "0.18"
 portable-pty = "0.9"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+tempfile = "3"
 tokio = { version = "1.54", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "1"
+toml_edit = "0.25"
 unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
@@ -31,12 +33,12 @@ rustix = { version = "1", features = ["fs", "process"] }
 socket2 = "0.6"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_System_Console",
     "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading",
 ] }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
-tempfile = "3"
 
 [[test]]
 name = "acp_e2e"

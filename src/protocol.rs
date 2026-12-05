@@ -9,6 +9,7 @@ pub use graphics::{
     MAX_IMAGE_DIMENSION, MAX_PLACEMENTS, Placement,
 };
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::agent::{AgentEvent, Observation};
+use crate::config::SettlingRules;
 use crate::conversation::{ConversationControls, ConversationItem, ConversationUpdate};
 use crate::handoff::{HandoffInput, HandoffPayload};
 use crate::mail::Mail;
@@ -31,10 +33,14 @@ pub struct Version {
     pub minor: u64,
 }
 
-pub const VERSION: Version = Version { major: 1, minor: 8 };
+pub const VERSION: Version = Version {
+    major: 1,
+    minor: 10,
+};
 // Old-format frames and terminal stream endings retain their original envelope.
 const STREAM_VERSION: Version = Version { major: 1, minor: 0 };
 const GRAPHICS_VERSION: Version = Version { major: 1, minor: 4 };
+const TREE_VERSION: Version = Version { major: 1, minor: 8 };
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 fn default_cols() -> u16 {
@@ -48,6 +54,58 @@ fn default_rows() -> u16 {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     List,
+    SetSettled {
+        session: u64,
+        settled: bool,
+    },
+    UndoSettlement {
+        session: u64,
+        token: u64,
+    },
+    SetPinned {
+        session: u64,
+        pinned: bool,
+    },
+    SetAutoSettleDisabled {
+        session: u64,
+        disabled: bool,
+    },
+    SetStopOnSettle {
+        session: u64,
+        pane: Option<u64>,
+        enabled: bool,
+    },
+    GetSettlingRules,
+    SetSettlingRules {
+        rules: SettlingRules,
+    },
+    LinkPullRequest {
+        session: u64,
+        link: PullRequestLink,
+    },
+    SetNativeUi {
+        enabled: bool,
+    },
+    /// Private foreground-shell lease, not a viewer subscription. `env` is
+    /// transient launch context; never include it in inspect or a checkpoint.
+    LaunchHarness {
+        token: String,
+        harness: String,
+        executable: PathBuf,
+        cwd: PathBuf,
+        env: BTreeMap<String, String>,
+    },
+    CloseForeground {
+        session: u64,
+        pane: u64,
+        launch: u64,
+    },
+    ForegroundInput {
+        session: u64,
+        pane: u64,
+        launch: u64,
+        input: Input,
+    },
     Create {
         name: String,
         repo: Option<PathBuf>,
@@ -82,6 +140,8 @@ pub enum Request {
     Prompt {
         session: u64,
         pane: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch: Option<u64>,
         text: String,
     },
     AnswerPermission {
@@ -98,6 +158,8 @@ pub enum Request {
     SetModel {
         session: u64,
         pane: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch: Option<u64>,
         model_id: String,
     },
     SubscribeConversation {
@@ -278,6 +340,32 @@ pub struct SessionInfo {
     /// Any running primary. Absent from a 1.0 peer; absence is not "stopped".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running: Option<bool>,
+    #[serde(default)]
+    pub settlement: Settlement,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settlement {
+    pub settled_at_ms: Option<u64>,
+    pub reactivated_at_ms: Option<u64>,
+    pub pinned: bool,
+    pub auto_settle_disabled: bool,
+    /// Present only while undo is available; tokens are scoped to this session.
+    pub undo: Option<SettlementUndo>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettlementUndo {
+    pub token: u64,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestLink {
+    /// Canonical GitHub owner/repository.
+    pub repository: String,
+    pub number: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,11 +417,22 @@ pub struct PaneMetadata {
     pub acp_adapter: Option<AcpAdapter>,
 }
 
+/// An ephemeral child over a terminal, not its primary or respawn recipe.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForegroundInfo {
+    pub id: u64,
+    pub harness: String,
+    pub cwd: PathBuf,
+    pub mode: PaneMode,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PaneInfo {
     #[serde(flatten)]
     pub metadata: PaneMetadata,
     pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreground: Option<ForegroundInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<Arc<AgentEvent>>,
 }
@@ -357,6 +456,8 @@ pub struct SessionDetails {
     pub rows: u16,
     pub layout: Layout,
     pub panes: Vec<PaneInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_pull_request: Option<PullRequestLink>,
 }
 
 /// One atomic change to what a native pane viewer should present. A patch
@@ -382,6 +483,10 @@ pub enum Reply {
         session: SessionDetails,
     },
     Ok,
+    SettlingRules {
+        rules: SettlingRules,
+    },
+    LaunchRaw,
     Frame {
         frame: Frame,
     },
@@ -631,6 +736,7 @@ pub async fn write_reply(
             STREAM_VERSION
         }
         Reply::Frame { .. } => GRAPHICS_VERSION,
+        Reply::TreeSnapshot { .. } | Reply::TreeUpdate { .. } => TREE_VERSION,
         Reply::Detached | Reply::Ended => STREAM_VERSION,
         _ => VERSION,
     };

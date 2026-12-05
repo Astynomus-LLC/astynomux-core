@@ -24,8 +24,17 @@ pub(super) struct SessionLaunch {
 
 impl Server {
     pub(super) fn identify_child(&self, id: SessionId, command: &mut CommandBuilder) {
+        use crate::intercept::{DIR_ENV, ROUTES_ENV, TOKEN_ENV};
         command.env(SESSION_ENV, id.0.to_string());
         command.env(CONTROL_SOCKET_ENV, &self.socket_path);
+        command.env_remove(TOKEN_ENV);
+        if cfg!(windows) && self.intercept_harnesses.is_empty() {
+            command.env_remove(DIR_ENV);
+            command.env_remove(ROUTES_ENV);
+        } else {
+            command.env(DIR_ENV, &self.data_dir);
+            command.env(ROUTES_ENV, &self.intercept_harnesses);
+        }
     }
 
     /// Caller owns `creating` from this check until registry insertion.
@@ -81,6 +90,7 @@ impl Server {
             path,
             branch: name.to_owned(),
             base: Some(base),
+            removed: false,
         }))
     }
 
@@ -157,6 +167,7 @@ impl Server {
                     coordinator,
                     pane: pane.0,
                 }),
+                settlement: Default::default(),
             },
         );
         r.topology += 1;

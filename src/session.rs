@@ -121,12 +121,13 @@ impl Backend {
 pub struct Pane {
     backend: Backend,
     launch: PaneLaunch,
+    shell_token: Option<String>,
     created_at_ms: u64,
 }
 
 impl Pane {
-    async fn spawn(
-        command: CommandBuilder,
+    pub(crate) async fn spawn(
+        mut command: CommandBuilder,
         size: Size,
         history_limit: usize,
         tsp: bool,
@@ -136,12 +137,70 @@ impl Pane {
             .as_millis()
             .try_into()?;
         let launch = PaneLaunch::capture(&command, tsp);
+        let shell_token = Self::bind_shell(&mut command, tsp)?;
         let pty = Pty::spawn_pane(command, size, history_limit, tsp).await?;
         Ok(Self {
             backend: Backend::Spawned(pty),
             launch,
+            shell_token,
             created_at_ms,
         })
+    }
+
+    fn bind_shell(command: &mut CommandBuilder, tsp: bool) -> Result<Option<String>> {
+        use crate::intercept::{DIR_ENV, ROUTES_ENV, TOKEN_ENV, supports};
+        if !tsp
+            && command.get_env(DIR_ENV).is_some()
+            && command.get_env(crate::agent::ADAPTER_ENV).is_none()
+            && let Some(session) = command.get_env(crate::SESSION_ENV).and_then(|s| s.to_str())
+            && supports(command)
+        {
+            let token = format!("{session}:{}", crate::action_key()?);
+            command.env(TOKEN_ENV, &token);
+            return Ok(Some(token));
+        }
+        command.env_remove(TOKEN_ENV);
+        command.env_remove(DIR_ENV);
+        command.env_remove(ROUTES_ENV);
+        Ok(None)
+    }
+
+    pub(crate) fn shell_token(&self) -> Option<&str> {
+        self.shell_token.as_deref()
+    }
+
+    pub(crate) fn exit_notice(
+        &self,
+    ) -> Result<impl Future<Output = Result<ExitStatus>> + Send + use<>> {
+        Ok(self.pty()?.exit_notice())
+    }
+
+    pub(crate) fn close(self) -> impl Future<Output = Result<()>> {
+        self.backend.close()
+    }
+
+    /// Keep the grid, history and existing observers, but retire the PTY.
+    /// The transition is synchronous; the returned release barrier owns no
+    /// registry borrow and completes only after the child and I/O close.
+    pub fn stop_retaining(&mut self) -> impl Future<Output = Result<()>> + Send + use<> {
+        let backend = match &self.backend {
+            Backend::Spawned(pty) => {
+                let screen = pty.screen().clone();
+                self.shell_token = None;
+                Some(std::mem::replace(
+                    &mut self.backend,
+                    Backend::Restored(screen),
+                ))
+            }
+            Backend::Restored(_) => None,
+        };
+        let close = backend.map(Backend::close);
+        async move {
+            if let Some(close) = close {
+                close.await?;
+            }
+            Ok(())
+        }
     }
 
     /// Own a restored grid without opening a PTY or inventing an exit status.
@@ -149,6 +208,7 @@ impl Pane {
         Self {
             backend: Backend::Restored(Screen::new(terminal, false)),
             launch,
+            shell_token: None,
             created_at_ms,
         }
     }
@@ -163,6 +223,24 @@ impl Pane {
 
     pub fn is_running(&self) -> bool {
         matches!(&self.backend, Backend::Spawned(pty) if pty.is_running())
+    }
+
+    /// A descendant may keep the slave live after the primary exits.
+    pub fn has_live_terminal(&self) -> bool {
+        matches!(&self.backend, Backend::Spawned(pty) if pty.has_live_terminal())
+    }
+
+    /// Requires a current integration prompt and the shell in control of the
+    /// terminal; a missing agent classification is not an idle signal.
+    pub fn is_idle_shell(&self) -> bool {
+        matches!(&self.backend, Backend::Spawned(pty) if pty.is_idle_shell())
+    }
+
+    pub(crate) fn last_shell_prompt_at_ms(&self) -> Option<u64> {
+        match &self.backend {
+            Backend::Spawned(pty) => pty.last_shell_prompt_at_ms(),
+            Backend::Restored(_) => None,
+        }
     }
 
     fn pty(&self) -> Result<&Pty> {
@@ -191,7 +269,7 @@ impl Pane {
         }
     }
 
-    fn resize(&self, size: Size) -> Result<()> {
+    pub(crate) fn resize(&self, size: Size) -> Result<()> {
         match &self.backend {
             Backend::Spawned(pty) => pty.resize_pane(size),
             Backend::Restored(screen) => screen.resize(size, |_| Ok(())),
@@ -292,6 +370,10 @@ impl Session {
         self.panes.get(&id)
     }
 
+    pub fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
+        self.panes.get_mut(&id)
+    }
+
     pub fn focused(&self) -> PaneId {
         self.focused
     }
@@ -344,7 +426,7 @@ impl Session {
 
     /// A successful exec replaces only the backend. A refused or failed
     /// exec leaves the old screen, its subscribers and launch metadata intact.
-    pub async fn respawn(&mut self, id: PaneId, command: CommandBuilder) -> Result<()> {
+    pub async fn respawn(&mut self, id: PaneId, mut command: CommandBuilder) -> Result<()> {
         let pane = self
             .panes
             .get_mut(&id)
@@ -364,17 +446,14 @@ impl Session {
             );
         }
         let size = pane.with_terminal(Terminal::size);
+        let shell_token = Pane::bind_shell(&mut command, pane.launch.tsp)?;
         let pty = Pty::spawn_pane(command, size, self.history_limit, pane.launch.tsp).await?;
         // A reaped primary may still have a reader (e.g. a descendant holds
         // the slave open). Retire that worker before committing the new PTY.
         // Cancellation or a cleanup error still leaves an inspectable grid.
-        if matches!(pane.backend, Backend::Spawned(_)) {
-            let retained = Backend::Restored(pane.screen().clone());
-            std::mem::replace(&mut pane.backend, retained)
-                .close()
-                .await?;
-        }
+        pane.stop_retaining().await?;
         pane.backend = Backend::Spawned(pty);
+        pane.shell_token = shell_token;
         Ok(())
     }
 
@@ -453,6 +532,10 @@ impl Default for Sessions {
 }
 
 impl Sessions {
+    pub(crate) fn history_limit(&self) -> usize {
+        self.history_limit
+    }
+
     pub fn with_scrollback_limit(lines: usize) -> Result<Self> {
         ensure!(
             lines <= MAX_SCROLLBACK_LINES,

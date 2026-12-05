@@ -156,7 +156,16 @@ impl View {
     }
 
     async fn pending_keys(&mut self, n: usize) -> Result<Vec<u64>> {
-        self.until(|v| v.pending().count() == n).await?;
+        self.until(|v| {
+            v.pending().count() == n
+                && v.controls["permission_keys"]
+                    .as_array()
+                    .is_some_and(|keys| {
+                        keys.len() == n
+                            && v.pending().all(|item| keys.contains(&item["request_key"]))
+                    })
+        })
+        .await?;
         self.pending()
             .map(|i| json_handle(&i["request_key"]))
             .collect()
@@ -173,6 +182,9 @@ impl View {
             v.items
                 .iter()
                 .any(|i| i["id"] == row && i["outcome"] == expected)
+                && v.controls["permission_keys"]
+                    .as_array()
+                    .is_some_and(|keys| keys.iter().all(|item| item.as_u64() != Some(key)))
         })
         .await?;
         assert_eq!(

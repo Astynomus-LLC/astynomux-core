@@ -12,26 +12,28 @@ use tokio::task::JoinHandle;
 
 use super::*;
 
-pub(super) struct Reader(JoinHandle<()>);
+struct AbortOnDrop(JoinHandle<()>);
+
+pub(super) struct Reader {
+    task: AbortOnDrop,
+    stop: oneshot::Sender<()>,
+}
 
 impl Reader {
     pub(super) async fn stop(mut self) -> Result<()> {
-        self.0.abort();
-        match (&mut self.0).await {
-            Err(e) if e.is_cancelled() => Ok(()),
-            result => result.context("join PTY I/O task"),
-        }
+        let _ = self.stop.send(());
+        (&mut self.task.0).await.context("join PTY I/O task")
     }
 }
 
-impl Drop for Reader {
+impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
 }
 
 pub(super) struct Notification {
-    _task: Reader,
+    _task: AbortOnDrop,
 }
 
 impl Notification {
@@ -47,7 +49,7 @@ impl Notification {
             }
         });
         Ok(Self {
-            _task: Reader(task),
+            _task: AbortOnDrop(task),
         })
     }
 }
@@ -58,6 +60,22 @@ pub(super) fn check_exit(child: &mut dyn Child) -> io::Result<Option<ExitStatus>
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             result => return result,
         }
+    }
+}
+
+pub(super) fn shell_controls_terminal(master: &dyn MasterPty, pid: u32) -> bool {
+    let Some(fd) = master.as_raw_fd() else {
+        return false;
+    };
+    // SAFETY: the caller borrows the still-owned descriptor under the
+    // master lock. The queries neither change nor signal the terminal.
+    unsafe {
+        if libc::tcgetpgrp(fd) != pid as libc::pid_t {
+            return false;
+        }
+        let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
+        libc::tcgetattr(fd, modes.as_mut_ptr()) == 0
+            && modes.assume_init().c_lflag & libc::ICANON == 0
     }
 }
 
@@ -118,6 +136,7 @@ pub(super) fn start_io(
     // exposed to a caller, or closed before deregistration.
     let fd =
         unsafe { AsyncFd::register(File::from(fd)).context("register PTY descriptor with Tokio") }?;
+    let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(async move {
         let result = {
             let read = async {
@@ -159,9 +178,30 @@ pub(super) fn start_io(
             tokio::pin!(read);
             // When the slave disappears even a partly accepted write may never
             // become writable again. Dropping the lane fails all outstanding acks.
-            tokio::select! { result = &mut read => result, () = write => read.await }
+            tokio::select! {
+                biased;
+                _ = stopped => {
+                    // Retain bytes already readable after reap. Bound the
+                    // drain: a descendant can still write or hold the slave.
+                    let mut file = fd.get_ref();
+                    let mut buf = [0; 8192];
+                    for _ in 0..8 {
+                        match file.read(&mut buf) {
+                            Ok(n) if n != 0 => output.feed(&buf[..n]),
+                            _ => break,
+                        }
+                    }
+                    Ok(())
+                }
+                result = &mut read => result,
+                () = write => read.await,
+            }
         };
+        drop(fd);
         output.finish(result);
     });
-    Ok(Reader(task))
+    Ok(Reader {
+        task: AbortOnDrop(task),
+        stop,
+    })
 }
