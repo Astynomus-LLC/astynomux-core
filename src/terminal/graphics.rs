@@ -16,8 +16,16 @@ enum State {
     Ground,
     Escape,
     Apc,
+    // vte 0.15 dispatches CSI 14 t but not CSI 16 t.
+    CellSize(usize),
     Payload,
     PayloadEscape,
+}
+
+pub(super) enum Action {
+    Frame(Vec<u8>),
+    Aborted,
+    CellSize,
 }
 
 #[derive(Default)]
@@ -36,20 +44,21 @@ impl Graphics {
         mem::take(&mut self.ready)
     }
 
-    fn finish(&mut self) {
-        if let Some(mut frame) = self.current.take() {
-            let len = frame.len() + 2;
-            if self.ready.len() < RECORD_LIMIT && len <= BYTE_LIMIT - self.queued_bytes {
-                frame.extend_from_slice(b"\x1b\\");
-                self.queued_bytes += len;
-                self.ready.push(frame);
-                return;
-            }
+    // The semantic consumer has already seen this frame; a full passive
+    // capture queue cannot prevent decoding or a reply.
+    pub(super) fn record(&mut self, frame: Vec<u8>) {
+        if self.ready.len() < RECORD_LIMIT && frame.len() <= BYTE_LIMIT - self.queued_bytes {
+            self.queued_bytes += frame.len();
+            self.ready.push(frame);
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
         }
-        self.dropped = self.dropped.saturating_add(1);
     }
 
-    pub(super) fn feed(&mut self, mut bytes: &[u8]) {
+    /// Stop at the first extension action, returning exactly how many bytes
+    /// the native processor must consume *before* executing it.
+    pub(super) fn scan(&mut self, mut bytes: &[u8]) -> (usize, Option<Action>) {
+        let len = bytes.len();
         use State::*;
         while !bytes.is_empty() {
             match self.state {
@@ -60,17 +69,44 @@ impl Graphics {
                     self.state = Escape;
                     bytes = &bytes[i + 1..];
                 }
+                CellSize(index) => {
+                    let b = bytes[0];
+                    bytes = &bytes[1..];
+                    self.state = if b == b"16t"[index] {
+                        if index == 2 {
+                            self.state = Ground;
+                            return (len - bytes.len(), Some(Action::CellSize));
+                        }
+                        CellSize(index + 1)
+                    } else if b == ESC {
+                        Escape
+                    } else {
+                        Ground
+                    };
+                }
                 Escape | Apc | PayloadEscape => {
                     let b = bytes[0];
                     bytes = &bytes[1..];
+                    let abandoned = matches!(self.state, PayloadEscape) && b != b'\\';
                     self.state = match (self.state, b) {
                         (PayloadEscape, b'\\') => {
-                            self.finish();
-                            Ground
+                            self.state = Ground;
+                            let action = if let Some(mut frame) = self.current.take() {
+                                frame.extend_from_slice(b"\x1b\\");
+                                Action::Frame(frame)
+                            } else {
+                                self.dropped = self.dropped.saturating_add(1);
+                                Action::Aborted
+                            };
+                            return (len - bytes.len(), Some(action));
                         }
                         (PayloadEscape | Escape, b'_') => {
                             self.current = None;
                             Apc
+                        }
+                        (PayloadEscape | Escape, b'[') => {
+                            self.current = None;
+                            CellSize(0)
                         }
                         (Apc, b'G') => {
                             self.current = Some(b"\x1b_G".to_vec());
@@ -81,6 +117,9 @@ impl Graphics {
                             if byte == ESC { Escape } else { Ground }
                         }
                     };
+                    if abandoned {
+                        return (len - bytes.len(), Some(Action::Aborted));
+                    }
                 }
                 Payload => {
                     let i = bytes
@@ -101,11 +140,13 @@ impl Graphics {
                         } else {
                             self.current = None;
                             self.state = Ground;
+                            return (len - rest.len(), Some(Action::Aborted));
                         }
                         bytes = rest;
                     }
                 }
             }
         }
+        (len, None)
     }
 }

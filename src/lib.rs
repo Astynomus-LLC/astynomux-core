@@ -1,14 +1,41 @@
-//! Local PTY ownership and the visible terminal grid. Coordinates are zero-based
-//! `(column, row)` throughout the public API.
+//! Local session daemon, socket transport and protocol, backed by in-process
+//! sessions, split layouts, PTYs and terminal grids. Grid coordinates are
+//! zero-based `(column, row)` throughout the public API.
 
+mod acp;
+pub mod agent;
+pub mod config;
+pub mod conversation;
+pub mod handoff;
 mod input;
+mod layout;
+pub mod mail;
+pub mod protocol;
 mod pty;
+pub mod schedule;
+pub mod server;
+mod session;
+mod store;
+pub mod surface;
 mod terminal;
+pub mod transport;
+mod tsp;
+mod worktree;
 
 pub use input::MouseButton;
+pub use layout::{Axis, Direction, Layout, Rect};
 pub use portable_pty::{CommandBuilder, ExitStatus};
-pub use pty::{Pty, Signal};
-pub use terminal::{Cell, Color, Flags, NamedColor, TermMode, Terminal};
+pub use pty::{PaneView, Pty, Signal};
+pub use session::{Pane, PaneId, PaneLaunch, Session, SessionId, Sessions};
+pub use terminal::{
+    Cell, Color, Flags, MAX_SCROLLBACK_LINES, NamedColor, SCROLLBACK_LIMIT, TermMode, Terminal,
+};
+pub use terminal::{TerminalSnapshot, row};
+
+/// Control identity inherited by every daemon-launched pane, including shells.
+/// Separate from native producer credentials, which screen-only panes never receive.
+pub const SESSION_ENV: &str = "ASTYNOMUX_SESSION";
+pub const CONTROL_SOCKET_ENV: &str = "ASTYNOMUX_CONTROL_SOCKET";
 
 /// Validated character-cell dimensions. A wide glyph needs two columns;
 /// ConPTY takes signed 16-bit dimensions. Limit accidental grid allocations,
@@ -45,6 +72,21 @@ impl Default for Size {
     fn default() -> Self {
         Self { cols: 80, rows: 24 }
     }
+}
+
+/// Live control addresses, unique for 2^52 allocations per daemon and exactly
+/// representable by JSON clients. A restart selects a new random base.
+fn action_key() -> anyhow::Result<u64> {
+    use std::sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    };
+    static NEXT: LazyLock<Result<AtomicU64, getrandom::Error>> =
+        LazyLock::new(|| getrandom::u64().map(AtomicU64::new));
+    let sequence = NEXT
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("allocate action handle: {e}"))?;
+    Ok(1 + (sequence.fetch_add(1, Ordering::Relaxed) & ((1 << 52) - 1)))
 }
 
 #[cfg(test)]

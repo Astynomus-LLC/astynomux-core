@@ -8,7 +8,25 @@ use super::*;
 
 // Do not abort the output reader on drop. ClosePseudoConsole (on the owner
 // thread) can block until the read pipe consumes the console's final data.
-pub(super) struct Reader;
+pub(super) struct Reader {
+    input: thread::JoinHandle<()>,
+    output: thread::JoinHandle<()>,
+}
+
+impl Reader {
+    pub(super) async fn stop(self) -> Result<()> {
+        tokio::task::spawn_blocking(move || {
+            let input = self.input.join();
+            let output = self.output.join();
+            ensure!(
+                input.is_ok() && output.is_ok(),
+                "ConPTY I/O worker panicked"
+            );
+            Ok(())
+        })
+        .await?
+    }
+}
 
 pub(super) struct Notification;
 
@@ -66,7 +84,7 @@ pub(super) fn start_io(
     let mut reader = master.try_clone_reader()?;
     let mut writer = master.take_writer()?;
     let screen = output.screen.clone();
-    thread::Builder::new()
+    let input_thread = thread::Builder::new()
         .name("conpty-input".into())
         .spawn(move || {
             while let Some(msg) = writes.blocking_recv() {
@@ -74,7 +92,7 @@ pub(super) fn start_io(
                 msg.finish(result, &screen);
             }
         })?;
-    thread::Builder::new()
+    let output_thread = thread::Builder::new()
         .name("conpty-output".into())
         .spawn(move || {
             let mut buf = [0; 8192];
@@ -96,5 +114,8 @@ pub(super) fn start_io(
             };
             output.finish(result);
         })?;
-    Ok(Reader)
+    Ok(Reader {
+        input: input_thread,
+        output: output_thread,
+    })
 }

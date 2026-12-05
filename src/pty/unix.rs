@@ -8,11 +8,21 @@ use nix::sys::signal::{Signal as UnixSignal, kill};
 use nix::unistd::Pid;
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::signal::unix::{SignalKind, signal as listen};
-use tokio::task::AbortHandle;
+use tokio::task::JoinHandle;
 
 use super::*;
 
-pub(super) struct Reader(AbortHandle);
+pub(super) struct Reader(JoinHandle<()>);
+
+impl Reader {
+    pub(super) async fn stop(mut self) -> Result<()> {
+        self.0.abort();
+        match (&mut self.0).await {
+            Err(e) if e.is_cancelled() => Ok(()),
+            result => result.context("join PTY I/O task"),
+        }
+    }
+}
 
 impl Drop for Reader {
     fn drop(&mut self) {
@@ -37,7 +47,7 @@ impl Notification {
             }
         });
         Ok(Self {
-            _task: Reader(task.abort_handle()),
+            _task: Reader(task),
         })
     }
 }
@@ -153,5 +163,5 @@ pub(super) fn start_io(
         };
         output.finish(result);
     });
-    Ok(Reader(task.abort_handle()))
+    Ok(Reader(task))
 }
