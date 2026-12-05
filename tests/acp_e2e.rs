@@ -488,6 +488,9 @@ async fn exercise() -> Result<()> {
         fresh["controls"]["model"].is_null(),
         "unreported model invented"
     );
+    let details = daemon.call(inspect.clone(), "session").await?;
+    assert_eq!(details["session"]["running"], true);
+    assert!(details["session"]["panes"][0].get("model").is_none());
 
     let mut states = daemon.open(json!({"type":"subscribe"})).await?;
     assert_eq!(states.next().await?["type"], "subscribed");

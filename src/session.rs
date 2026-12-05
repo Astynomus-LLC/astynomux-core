@@ -225,6 +225,14 @@ impl Pane {
         matches!(&self.backend, Backend::Spawned(pty) if pty.is_running())
     }
 
+    pub(crate) fn presentation(&self) -> (bool, Option<String>) {
+        if self.launch.tsp && self.is_running() {
+            self.screen().presentation()
+        } else {
+            (false, None)
+        }
+    }
+
     /// A descendant may keep the slave live after the primary exits.
     pub fn has_live_terminal(&self) -> bool {
         matches!(&self.backend, Backend::Spawned(pty) if pty.has_live_terminal())

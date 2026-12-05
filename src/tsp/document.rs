@@ -484,6 +484,35 @@ impl Document {
         Ok(())
     }
 
+    /// Never materialize the tree, read transcript/terminal text or mistake a
+    /// highlighted picker choice for a committed model. The semantic chip's
+    /// direct text child names the model; effort and icons are separate nodes.
+    pub(super) fn model(&self) -> Option<&str> {
+        fn find(doc: &Document, id: u64) -> Option<&str> {
+            let n = &doc.records[&id].view;
+            if n.settled || n.content.hidden == Some(true) || n.content.region == Some(Region::Main)
+            {
+                return None;
+            }
+            if n.content.purpose == Some(UiPurpose::ModelChip) {
+                let mut labels = n
+                    .children
+                    .iter()
+                    .map(|id| &doc.records[id].view)
+                    .filter(|v| {
+                        v.kind == UiKind::Text
+                            && v.content.hidden != Some(true)
+                            && v.content.purpose != Some(UiPurpose::EffortChip)
+                    })
+                    .filter_map(|v| v.content.text.as_deref().filter(|s| !s.is_empty()));
+                let label = labels.next()?;
+                return labels.next().is_none().then_some(label);
+            }
+            n.children.iter().find_map(|id| find(doc, *id))
+        }
+        find(self, ROOT)
+    }
+
     pub(crate) fn activity(&self) -> Option<AgentState> {
         if self.suspended {
             return None;

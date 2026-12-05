@@ -77,6 +77,11 @@ impl AcpSession {
         self.host.as_ref().is_some_and(Host::is_running)
     }
 
+    pub(super) fn model(&self) -> Option<String> {
+        let model = self.controls.model.as_ref()?;
+        (self.is_running() && !model.current.is_empty()).then(|| model.current.clone())
+    }
+
     pub(super) fn dismiss_permissions(&mut self) {
         let Some(host) = &self.host else {
             return;

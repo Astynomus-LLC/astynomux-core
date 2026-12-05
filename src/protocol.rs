@@ -431,6 +431,12 @@ pub struct PaneInfo {
     #[serde(flatten)]
     pub metadata: PaneMetadata,
     pub running: bool,
+    /// Positive evidence of a current native TSP surface, not the launch offer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tsp_visible: bool,
+    /// Current reported model of the displayed process; not part of the launch recipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground: Option<ForegroundInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

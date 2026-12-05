@@ -105,6 +105,14 @@ impl Foreground {
         self.surface.as_ref().map(|_| self.info.clone())
     }
 
+    pub(super) fn presentation(&self) -> (bool, Option<String>) {
+        match &self.surface {
+            Some(Surface::Acp(s)) => (false, s.model()),
+            Some(Surface::Tsp(p)) => p.presentation(),
+            None => (false, None),
+        }
+    }
+
     pub(super) fn conversation(&self) -> Option<&AcpSession> {
         match &self.surface {
             Some(Surface::Acp(s)) => Some(s),

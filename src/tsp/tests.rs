@@ -32,6 +32,24 @@ impl Host {
 }
 
 #[test]
+fn only_a_visible_committed_model_chip_supplies_metadata() {
+    let mut h = Host::new(true);
+    h.hello("omp", 1);
+    h.open();
+    h.frame(1, json!([["add","chip","doc",null,{"id":"chip","k":"row","p":{"role":"omp.composer.model"},"c":[
+        {"id":"effort","k":"effort","p":{"level":"high","role":"omp.composer.model.effort"}},
+        {"id":"name","k":"text","p":{"text":"Surveyor"}}]}]]));
+    assert_eq!(h.0.model(), Some("Surveyor"));
+    h.frame(2, json!([["text", "name", "replace", "Atlas"]]));
+    assert_eq!(h.0.model(), Some("Atlas"));
+    h.frame(3, json!([["set","chip",{"hidden":true}]]));
+    assert_eq!(h.0.model(), None);
+    h.frame(4, json!([["set","chip",{"hidden":false}]]));
+    h.bytes(b"Model: a raw PTY guess");
+    assert_eq!(h.0.model(), None);
+}
+
+#[test]
 fn no_supported_hello_leaves_the_vt_path_intact() {
     for (enabled, app, version) in [(false, "omp", 1), (true, "other", 1), (true, "omp", 2)] {
         let mut h = Host::new(enabled);

@@ -47,6 +47,11 @@ impl<'a> Lane<'a> {
         self.daemon.open(self.address(request)).await
     }
 
+    async fn inspected_model(&self) -> Result<Value> {
+        let details = self.call(json!({"type":"inspect"}), "session").await?;
+        Ok(details["session"]["panes"][0]["model"].clone())
+    }
+
     async fn global(&self, expected: &str) -> Result<()> {
         let r = self
             .daemon
@@ -355,6 +360,7 @@ async fn model_switch(lane: &Lane<'_>, view: &mut View, gate: &File) -> Result<(
         view.controls["model"]["current"], "survey/v1",
         "unconfirmed switch"
     );
+    assert_eq!(lane.inspected_model().await?, "survey/v1");
     lane.call(
         json!({"type":"prompt","text":"not during a switch"}),
         "error",
@@ -367,6 +373,7 @@ async fn model_switch(lane: &Lane<'_>, view: &mut View, gate: &File) -> Result<(
             && v.controls["turn"]["state"] != "switching_model"
     })
     .await?;
+    assert_eq!(lane.inspected_model().await?, "atlas/v2");
     assert_eq!(
         view.revision, before,
         "a model switch changed content revision"
@@ -380,6 +387,7 @@ async fn model_switch(lane: &Lane<'_>, view: &mut View, gate: &File) -> Result<(
         view.controls["model"]["current"], "atlas/v2",
         "rejected model became current"
     );
+    assert_eq!(lane.inspected_model().await?, "atlas/v2");
     view.reconnect(lane).await?;
     Ok(())
 }

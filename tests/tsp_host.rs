@@ -51,7 +51,8 @@ fn inline(input: &mut impl BufRead) -> Result<()> {
             ["add","dock","s:1",null,{"id":"dock","k":"col","c":[
                 {"id":"composer","k":"col","p":{"role":"omp.editor"},"c":[
                     {"id":"draft","k":"editor","p":{"text":"held draft","sendable":true}},
-                    {"id":"chip","k":"row","p":{"role":"omp.composer.model","actions":{"click":"status.model"}}}
+                    {"id":"chip","k":"row","p":{"role":"omp.composer.model","actions":{"click":"status.model"}},"c":[
+                        {"id":"model-name","k":"text","p":{"text":"Surveyor"}}]}
                 ]}
             ]}], ["focus","draft"]
         ]),
@@ -210,6 +211,10 @@ async fn late_tree_deltas_input_handback_exit_and_generation() -> Result<()> {
         assert_eq!((cut["version"]["minor"].as_u64(),cut["revision"].as_u64(),cut.get("tree")), (Some(8),Some(0),Some(&Value::Null)));
         let mut rows = d.open(json!({"type":"attach","session":session,"pane":pane})).await?;
         showing(&mut rows, "ROW BEFORE HELLO").await?;
+        let inspect = json!({"type":"inspect","session":session});
+        let offered = d.call(inspect.clone(),"session").await?;
+        assert_eq!(offered["session"]["panes"][0]["tsp"], true);
+        assert!(offered["session"]["panes"][0].get("tsp_visible").is_none());
         let key = |text: &str| json!({"type":"input","session":session,"pane":pane,"input":{"type":"text","text":text}});
         d.call(key("!"),"ok").await?;
         let mut rev = 0;
@@ -218,6 +223,9 @@ async fn late_tree_deltas_input_handback_exit_and_generation() -> Result<()> {
         let editor = tree["focus"].as_u64().context("focused editor")?.to_string();
         assert_eq!(nodes[&editor]["text"], "held draft");
         let chip = nodes.values().find(|n| n["role"] == "omp.composer.model").context("model chip")?;
+        let visible = d.call(inspect.clone(),"session").await?;
+        assert_eq!(visible["session"]["panes"][0]["tsp_visible"], true);
+        assert_eq!(visible["session"]["panes"][0]["model"], "Surveyor");
         let click = json!({"type":"tree_input","session":session,"pane":pane,"tree_id":tree["id"],"node":chip["id"],"input":{"type":"click"}});
         state(&mut states,pane,"waiting_for_input").await?;
         for gesture in [json!({"type":"focus"}),json!({"type":"undo"}),json!({"type":"send","text":"held draft"})] {
@@ -231,6 +239,9 @@ async fn late_tree_deltas_input_handback_exit_and_generation() -> Result<()> {
         d.call(json!({"type":"resize","session":session,"pane":pane,"cols":90,"rows":24}),"ok").await?;
         change(&mut trees,&mut rev,"rows").await?;
         showing(&mut rows,"PLAIN CONTROL RESTORED").await?;
+        let handback = d.call(inspect,"session").await?;
+        assert!(handback["session"]["panes"][0].get("tsp_visible").is_none());
+        assert!(handback["session"]["panes"][0].get("model").is_none());
         let cleared = states.next().await?;
         assert_eq!((&cleared["type"], &cleared["pane"]), (&json!("agent_cleared"), &json!(pane)));
         assert_eq!(d.call(click.clone(),"error").await?["code"], "invalid_request");

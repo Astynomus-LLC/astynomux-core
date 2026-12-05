@@ -191,6 +191,10 @@ impl Lane {
         (self.feed.revision, tree, rx)
     }
 
+    pub(crate) fn model(&self) -> Option<&str> {
+        self.ingress.as_ref()?.peer.visible()?.document.model()
+    }
+
     pub(crate) fn activity_cut(&mut self) -> Option<ActivityCut> {
         self.ingress.as_ref()?;
         let rx = self

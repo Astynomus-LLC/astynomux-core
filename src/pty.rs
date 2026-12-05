@@ -108,6 +108,11 @@ impl Screen {
         self.lock().tree.cut()
     }
 
+    pub(crate) fn presentation(&self) -> (bool, Option<String>) {
+        let state = self.lock();
+        (!state.tree.rows(), state.tree.model().map(str::to_owned))
+    }
+
     pub(crate) fn activity_cut(&self) -> Option<tsp::ActivityCut> {
         self.lock().tree.activity_cut()
     }

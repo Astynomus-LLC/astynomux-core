@@ -261,6 +261,8 @@ impl Registry {
                 vec![PaneInfo {
                     metadata: acp.metadata.clone(),
                     running: acp.is_running(),
+                    tsp_visible: false,
+                    model: acp.model(),
                     foreground: None,
                     agent: self.agents.last(acp.pane()),
                 }],
@@ -271,10 +273,15 @@ impl Registry {
                     .iter()
                     .map(|&(id, _)| -> Result<_> {
                         let p = s.pane(id).unwrap();
+                        let foreground = self.foregrounds.get(&id);
+                        let (tsp_visible, model) =
+                            foreground.map_or_else(|| p.presentation(), Foreground::presentation);
                         Ok(PaneInfo {
                             metadata: launch::metadata(id, p, self.agents.adapter(id))?,
                             agent: self.agents.last(id),
-                            foreground: self.foregrounds.get(&id).and_then(Foreground::visible),
+                            foreground: foreground.and_then(Foreground::visible),
+                            tsp_visible,
+                            model,
                             running: p.is_running(),
                         })
                     })
