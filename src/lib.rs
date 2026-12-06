@@ -4,6 +4,10 @@
 
 mod acp;
 pub mod agent;
+mod cli;
+pub use cli::run_cli;
+/// The package release, independent of the wire protocol version.
+pub const RELEASE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod config;
 pub mod conversation;
 #[doc(hidden)]
@@ -13,6 +17,7 @@ mod input;
 pub mod intercept;
 mod layout;
 pub mod mail;
+pub mod managed;
 pub mod protocol;
 mod pty;
 pub mod schedule;

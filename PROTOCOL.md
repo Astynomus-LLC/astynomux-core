@@ -1,4 +1,4 @@
-# Astynomux local protocol 1.11
+# Astynomux local protocol 1.12
 
 The daemon owns sessions, processes, terminal grids, live UI trees, conversations, per-pane agent state, per-session mailboxes and configured schedules. A connection is one control transaction or one opt-in stream: terminal rows, a retained tree, a conversation, global agent state or one addressed mailbox. A connection is not the lifetime of a session.
 
@@ -16,7 +16,7 @@ Every request, reply, stream frame and terminal event has these **top-level** fi
 
 | Field | Meaning |
 |---|---|
-| `version` | Object with required unsigned 64-bit integer `major` and `minor`. Current control writers use `{"major":1,"minor":11}`. Plain terminal frames, `ended` and `detached` retain 1.0; Kitty frames retain 1.4 and retained-tree snapshots/updates retain 1.8. |
+| `version` | Object with required unsigned 64-bit integer `major` and `minor`. Current control writers use `{"major":1,"minor":12}`. Plain terminal frames, `ended` and `detached` retain 1.0; Kitty frames retain 1.4 and retained-tree snapshots/updates retain 1.8. |
 | `type` | Required case-sensitive string identifying the request or reply. Values below are literal. |
 
 All other fields are siblings of `type`, except for explicitly nested objects below. JSON field order does not matter. Receivers validate the version **before dispatching the payload**; an unknown major in a syntactically valid envelope gets `unsupported_version` even if the type is unfamiliar or its fields do not match v1. An ill-formed/missing version is `invalid_message`. Replies to incompatible requests use the daemon's own version.
@@ -25,12 +25,15 @@ Within a major, accept every minor and ignore unknown record fields. Minor revis
 
 Counts, positions, daemon session/pane/item IDs and revisions are JSON integers, never decimal strings. IDs, revisions and history positions are unsigned 64-bit; handle them without rounding (particularly in JavaScript). Harness tool IDs, option IDs and native generation keys are opaque **strings**. `cols`, `rows` and physical-column coordinates are unsigned 16-bit. Strings, including paths and argv, are Unicode. Paths use the host's native syntax. Session and pane IDs are local to a daemon's data directory and survive restart with that directory's [checkpoint](PERSISTENCE.md). Stream revisions are not restart tokens.
 
+The local desktop may start a bundled or independently selected core with a separate, private supervisor. Its per-launch authority is kept in private config-scoped storage, never in the public socket protocol, argv or the environment inherited by sessions. Graceful stop compares the confirmed activity fingerprint again at admission shutdown. After an explicit timeout, only that supervisor can force its still-owned child; a PID or executable name is not proof. A legacy, manual, PATH, overridden or remote daemon is never an update target. `astynomux-core --release-info` prints `{version,protocol_major,protocol_minor}` for a trusted binary without starting it.
+
 ## Requests and one-shot replies
 
 Open a **fresh connection for each control request**. Write one request and read one reply, then close. No request IDs, pipelining or unsolicited events on control connections. `attach`, `subscribe`, `subscribe_tree`, `subscribe_conversation` and `inbox` are viewer streams; `launch_harness` is a foreground process lease, not a viewer. Use separate controls while subscribed. Wait for the preceding reply if ordering matters. Concurrent controls from independent clients have no client-defined ordering.
 
 | Request `type` | Payload fields | Success reply |
 |---|---|---|
+| `core_info` (1.12) | Read-only capability probe. Optional 32-byte random `challenge`. | `core_info`: `release` (package version), `activity` (`active_sessions`, display sample `names`, opaque `fingerprint`), optional `proof` bound to this launch, challenge, version and activity. No stop operation is available on the daemon socket, including via SSH or relay. |
 | `list` | None. | `sessions` |
 | `create` | `name`: required string. `repo`: optional absolute path string or `null` (default). `command`: array of strings (default `[]`); nonempty = executable followed by literal argv. `cols`, `rows`: initial dimensions, default 80, 24. | `created` |
 | `create_acp` (1.5) | `name`; **exactly one** of `cwd` (existing workspace) and `repo` (new managed worktree), both absolute paths. `command`: executable and literal arguments; absent or `[]` means `["omp","acp","--offline"]`, restricting omp's auxiliary services. | `created`, only after the agent has initialized and opened a session |

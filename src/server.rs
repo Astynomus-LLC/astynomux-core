@@ -8,6 +8,7 @@ mod conversation;
 pub(crate) mod foreground;
 mod handoff;
 mod launch;
+mod lifecycle;
 mod log;
 mod mailbox;
 mod orchestration;
@@ -79,6 +80,7 @@ struct Registry {
     mailboxes: mailbox::Mailboxes,
     schedule_cursors: BTreeMap<String, scheduler::Cursor>,
     topology: u64,
+    stopping: bool,
     settling_rules: SettlingRules,
 }
 
@@ -94,6 +96,7 @@ impl From<Sessions> for Registry {
             mailboxes: mailbox::Mailboxes::default(),
             schedule_cursors: BTreeMap::new(),
             topology: 0,
+            stopping: false,
             settling_rules: SettlingRules::default(),
         }
     }
@@ -113,6 +116,7 @@ struct Server {
     // When both gates are needed, acquire creating before settling.
     settling: Mutex<()>,
     config_path: PathBuf,
+    identity: Option<crate::managed::ChildIdentity>,
     pr_changed: tokio::sync::Notify,
 }
 
@@ -356,6 +360,7 @@ impl Server {
             creating: Mutex::new(()),
             settling: Mutex::new(()),
             config_path: PathBuf::new(),
+            identity: None,
             pr_changed: tokio::sync::Notify::new(),
         }
     }
@@ -422,6 +427,22 @@ impl Server {
 
     async fn control(self: &Arc<Self>, request: Request) -> Outcome<Reply> {
         match request {
+            Request::CoreInfo { challenge } => {
+                let activity = self.registry.lock().await.activity();
+                let release = crate::RELEASE_VERSION.to_owned();
+                let proof = self
+                    .identity
+                    .as_ref()
+                    .zip(challenge.as_ref())
+                    .map(|(id, nonce)| {
+                        id.proof(nonce, &release, crate::protocol::VERSION, &activity)
+                    });
+                Ok(Reply::CoreInfo {
+                    release,
+                    activity,
+                    proof,
+                })
+            }
             Request::SetSettled { session, settled } => {
                 self.set_session_settled(SessionId(session), settled).await
             }
@@ -1061,6 +1082,14 @@ async fn stream_changes<T: Clone>(
 /// Bind only the configured filesystem socket. Shutdown stops admission,
 /// releases clients, then reaps the owned sessions; it never removes worktrees.
 pub async fn run(config: Config, shutdown: impl Future<Output = io::Result<()>>) -> Result<()> {
+    run_inner(config, shutdown, None).await
+}
+
+pub(crate) async fn run_inner(
+    config: Config,
+    shutdown: impl Future<Output = io::Result<()>>,
+    mut control: Option<crate::managed::ChildControl>,
+) -> Result<()> {
     let empty = Sessions::with_scrollback_limit(config.scrollback_lines)?;
     let store = Store::open(&config.data_dir)?;
     store.check_socket_path(&config.socket_path)?;
@@ -1073,6 +1102,7 @@ pub async fn run(config: Config, shutdown: impl Future<Output = io::Result<()>>)
         .await
         .with_context(|| format!("listen on {}", config.socket_path.display()))?;
     let server = Arc::new(Server {
+        identity: control.as_ref().map(|c| c.identity.clone()),
         intercept_harnesses: config.intercept_harnesses.join(" "),
         harnesses: config.harnesses,
         schedules: config.schedules.into(),
@@ -1104,6 +1134,25 @@ pub async fn run(config: Config, shutdown: impl Future<Output = io::Result<()>>)
             tokio::select! {
                 biased;
                 r = &mut shutdown => break r.context("shutdown signal"),
+                Some(expected) = async {
+                    match control.as_mut() {
+                        Some(c) => c.requests.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    // Drain in-flight launches first. Hold the registry from the
+                    // comparison through cancellation: no new work can slip in.
+                    let _creating = server.creating.lock().await;
+                    let mut registry = server.registry.lock().await;
+                    if registry.activity().fingerprint != expected {
+                        crate::managed::ChildControl::reply(false)?;
+                        continue;
+                    }
+                    registry.stopping = true;
+                    clients.shutdown().await;
+                    crate::managed::ChildControl::reply(true)?;
+                    break Ok(());
+                }
                 () = &mut snapshots => unreachable!("snapshot timer never completes"),
                 Some(result) = clients.join_next(), if !clients.is_empty() => {
                     if let Err(e) = result { eprintln!("client task: {e}"); }

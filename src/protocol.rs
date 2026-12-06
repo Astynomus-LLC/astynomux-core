@@ -35,7 +35,7 @@ pub struct Version {
 
 pub const VERSION: Version = Version {
     major: 1,
-    minor: 11,
+    minor: 12,
 };
 // Old-format frames and terminal stream endings retain their original envelope.
 const STREAM_VERSION: Version = Version { major: 1, minor: 0 };
@@ -53,6 +53,10 @@ fn default_rows() -> u16 {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
+    CoreInfo {
+        #[serde(default)]
+        challenge: Option<[u8; 32]>,
+    },
     List,
     SetSettled {
         session: u64,
@@ -484,6 +488,12 @@ pub enum TreeChange {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
+    CoreInfo {
+        release: String,
+        activity: crate::managed::Activity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<[u8; 32]>,
+    },
     Sessions {
         sessions: Vec<SessionInfo>,
     },

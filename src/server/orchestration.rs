@@ -40,14 +40,11 @@ impl Server {
     /// Caller owns `creating` from this check until registry insertion.
     pub(super) async fn check_name(&self, name: &str) -> Outcome<()> {
         worktree::validate_name(name).map_err(Fault::invalid)?;
-        if self
-            .registry
-            .lock()
-            .await
-            .labels
-            .values()
-            .any(|l| l.name == name)
-        {
+        let registry = self.registry.lock().await;
+        if registry.stopping {
+            return Err(Fault::invalid(anyhow!("daemon is shutting down")));
+        }
+        if registry.labels.values().any(|l| l.name == name) {
             return Err(Fault {
                 code: "conflict",
                 cause: anyhow!("session name already in use: {name}"),

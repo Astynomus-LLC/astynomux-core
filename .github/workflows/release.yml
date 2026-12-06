@@ -1,0 +1,136 @@
+name: Package release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-assets-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  build:
+    if: github.ref_type == 'tag'
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - id: checkout
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Verify release version and native toolchain
+        run: |
+          rustup default stable
+          [[ "$(rustc -vV | sed -n 's/^host: //p')" == "$TARGET" ]]
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+      - name: Verify managed lifecycle on the native release platform
+        run: cargo test --locked --release --target "$TARGET" --test managed_lifecycle
+      - name: Build tagged core
+        run: cargo build --locked --release --target "$TARGET" --bin astynomux-core
+      - name: Probe and package standalone executable
+        run: |
+          mkdir dist
+          stem="astynomux-core-$TAG-$TARGET"
+          cd "target/$TARGET/release"
+          binary=astynomux-core
+          if [[ "$RUNNER_OS" == Windows ]]; then binary+=.exe; fi
+          "./$binary" --release-info > release-info.json
+          python - <<'PY'
+          import json, os
+          with open('release-info.json') as f:
+              info = json.load(f)
+          assert info['version'] == os.environ['TAG'][1:], info
+          assert all(type(info[k]) == int and info[k] >= 0 for k in ('protocol_major', 'protocol_minor')), info
+          PY
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            archive="$stem.zip"
+            python -m zipfile -c "../../../dist/$archive" "$binary"
+          else
+            archive="$stem.tar.gz"
+            COPYFILE_DISABLE=1 tar --format=ustar -czf "../../../dist/$archive" "$binary"
+          fi
+          cd ../../../dist
+          if [[ "$RUNNER_OS" == macOS ]]; then shasum -a 256 "$archive"; else sha256sum "$archive"; fi > "$archive.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}-${{ github.run_attempt }}
+          path: dist/*
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-*
+          path: artifacts
+      - name: Prepare a complete draft (never replace published assets)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILT_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -eu -o pipefail
+          [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$BUILT_COMMIT" ]]
+          mkdir assets
+          for target in x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc; do
+            # A failed-job retry can reuse successful matrix legs from a prior attempt.
+            dir=$(printf '%s\n' artifacts/release-"$target"-* | sort -V | tail -1)
+            ext=tar.gz; if [[ "$target" == *-windows-* ]]; then ext=zip; fi
+            name="astynomux-core-$TAG-$target.$ext"
+            (cd "$dir" && sha256sum --check --strict "$name.sha256")
+            mv "$dir/$name" "$dir/$name.sha256" assets/
+          done
+          cd assets
+          if ! gh release view "$TAG" --json id > /dev/null; then
+            gh release create "$TAG" --verify-tag --draft --title "$TAG" --generate-notes
+          fi
+          state=$(gh release view "$TAG" --json isDraft,assets)
+          missing=()
+          for file in *; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            if jq -e --arg f "$file" '.assets | any(.name == $f)' <<< "$state" > /dev/null; then
+              jq -e --arg f "$file" --arg d "$digest" '.assets | any(.name == $f and .state == "uploaded" and .digest == $d)' <<< "$state" > /dev/null ||
+                { echo "Existing $file differs, refusing to replace it" >&2; exit 1; }
+            else
+              missing+=("$file")
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]]
+            gh release upload "$TAG" "${missing[@]}"
+          fi
+          state=$(gh release view "$TAG" --json assets)
+          for file in *; do
+            digest="sha256:$(sha256sum "$file" | cut -d' ' -f1)"
+            jq -e --arg f "$file" --arg d "$digest" '.assets | any(.name == $f and .state == "uploaded" and .digest == $d)' <<< "$state" > /dev/null
+          done
+          echo "All six release assets verified; a maintainer can publish the draft."
