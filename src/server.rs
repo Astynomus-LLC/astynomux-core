@@ -124,6 +124,11 @@ struct Fault {
 
 type Outcome<T> = Result<T, Fault>;
 
+enum PaneClose {
+    Explicit,
+    Split { launch: Option<u64> },
+}
+
 impl Fault {
     fn invalid(cause: impl Into<anyhow::Error>) -> Self {
         Self {
@@ -355,6 +360,66 @@ impl Server {
         }
     }
 
+    async fn close_pane(&self, session: u64, pane: Option<u64>, mode: PaneClose) -> Outcome<Reply> {
+        let id = SessionId(session);
+        let _settling = self.settling.lock().await;
+        let (primary, foreground, fit) = {
+            let mut r = self.registry.lock().await;
+            if let PaneClose::Split { .. } = mode
+                && !matches!(r.session(session)?, SessionRef::Terminal(s) if s.rectangles().len() > 1)
+            {
+                return Err(Fault {
+                    code: "conflict",
+                    cause: anyhow!("not a split; the last pane was not closed"),
+                });
+            }
+            if let Some(acp) = r.acp_sessions.get(&id) {
+                acp.target(pane)?;
+                let close = r.remove_session(id)?;
+                drop(r);
+                close.await?;
+                return Ok(Reply::Ok);
+            }
+            let (target, _) = r.pane(session, pane)?;
+            match mode {
+                PaneClose::Explicit => r.require_shell(target)?,
+                PaneClose::Split { launch } => {
+                    if r.foregrounds.get(&target).map(Foreground::id) != launch {
+                        return Err(Fault {
+                            code: "conflict",
+                            cause: anyhow!("pane foreground changed; nothing was closed"),
+                        });
+                    }
+                }
+            }
+            let primary = r.sessions.close_pane(id, target);
+            let mut foreground = None;
+            if r.sessions.get(id).and_then(|s| s.pane(target)).is_none() {
+                foreground = r.foregrounds.remove(&target);
+                r.agents.remove(target);
+                if let Some(label) = r.labels.get_mut(&id) {
+                    label.settlement.stop_on_settle.remove(&target);
+                    if label.helper.is_some_and(|link| link.pane == target.0) {
+                        label.helper = None;
+                    }
+                }
+            }
+            if r.sessions.get(id).is_none() {
+                r.labels.remove(&id);
+                r.mailboxes.remove(id);
+            }
+            r.topology += 1;
+            (primary, foreground, r.fit_foregrounds(id))
+        };
+        let reaped = match foreground {
+            Some(foreground) => foreground.close().await,
+            None => Ok(()),
+        };
+        primary.await.and(reaped)?;
+        fit?;
+        Ok(Reply::Ok)
+    }
+
     async fn control(self: &Arc<Self>, request: Request) -> Outcome<Reply> {
         match request {
             Request::SetSettled { session, settled } => {
@@ -568,41 +633,15 @@ impl Server {
                 })
             }
             Request::ClosePane { session, pane } => {
-                let id = SessionId(session);
-                let _settling = self.settling.lock().await;
-                let close = {
-                    let mut r = self.registry.lock().await;
-                    if let Some(acp) = r.acp_sessions.get(&id) {
-                        acp.target(pane)?;
-                        let close = r.remove_session(id)?;
-                        drop(r);
-                        close.await?;
-                        return Ok(Reply::Ok);
-                    }
-                    let (target, _) = r.pane(session, pane)?;
-                    r.require_shell(target)?;
-                    let release = r.sessions.close_pane(id, target);
-                    if r.sessions.get(id).and_then(|s| s.pane(target)).is_none() {
-                        r.agents.remove(target);
-                        if let Some(label) = r.labels.get_mut(&id) {
-                            label.settlement.stop_on_settle.remove(&target);
-                        }
-                        if let Some(label) = r.labels.get_mut(&id)
-                            && label.helper.is_some_and(|link| link.pane == target.0)
-                        {
-                            label.helper = None;
-                        }
-                    }
-                    if r.sessions.get(id).is_none() {
-                        r.labels.remove(&id);
-                        r.mailboxes.remove(id);
-                    }
-                    r.topology += 1;
-                    r.fit_foregrounds(id)?;
-                    release
-                };
-                close.await?;
-                Ok(Reply::Ok)
+                self.close_pane(session, pane, PaneClose::Explicit).await
+            }
+            Request::CloseSplitPane {
+                session,
+                pane,
+                launch,
+            } => {
+                self.close_pane(session, Some(pane), PaneClose::Split { launch })
+                    .await
             }
             Request::Respawn { session, pane } => {
                 let id = SessionId(session);
@@ -835,6 +874,7 @@ impl Server {
                         | Request::Kill { .. }
                         | Request::Split { .. }
                         | Request::ClosePane { .. }
+                        | Request::CloseSplitPane { .. }
                         | Request::Resize { .. }
                         | Request::Respawn { .. }
                         | Request::SetSettled { .. }

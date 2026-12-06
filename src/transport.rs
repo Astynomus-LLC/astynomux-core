@@ -17,7 +17,13 @@ mod windows;
 use windows as os;
 
 pub use os::Stream;
-pub(crate) use os::{create_private_dir, ensure_private_dir, same_directory};
+pub(crate) use os::{create_private_dir, same_directory};
+
+/// Create or verify a private local directory under the daemon's platform
+/// ownership and permissions policy. Never relax an existing directory's ACL.
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    os::ensure_private_dir(path)
+}
 
 pub struct Listener {
     inner: os::Listener,

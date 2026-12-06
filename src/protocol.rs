@@ -35,7 +35,7 @@ pub struct Version {
 
 pub const VERSION: Version = Version {
     major: 1,
-    minor: 10,
+    minor: 11,
 };
 // Old-format frames and terminal stream endings retain their original envelope.
 const STREAM_VERSION: Version = Version { major: 1, minor: 0 };
@@ -199,6 +199,11 @@ pub enum Request {
     ClosePane {
         session: u64,
         pane: Option<u64>,
+    },
+    CloseSplitPane {
+        session: u64,
+        pane: u64,
+        launch: Option<u64>,
     },
     Respawn {
         session: u64,
@@ -602,7 +607,7 @@ struct Header {
     version: Version,
 }
 
-fn decode<T: DeserializeOwned>(line: &[u8]) -> Result<T, ProtocolError> {
+fn decode<T: DeserializeOwned>(line: &[u8]) -> Result<(Version, T), ProtocolError> {
     // Inspect only the version before invoking this major's payload schema.
     // Unknown header fields (including large frame payloads) are skipped in place.
     let line = std::str::from_utf8(line).map_err(|e| ProtocolError {
@@ -614,18 +619,18 @@ fn decode<T: DeserializeOwned>(line: &[u8]) -> Result<T, ProtocolError> {
         return Err(ProtocolError {
             code: "unsupported_version",
             message: format!(
-                "unsupported protocol major {}; expected {}",
-                version.major, VERSION.major
+                "unsupported protocol major {} (peer {}.{}; expected {}.{})",
+                version.major, version.major, version.minor, VERSION.major, VERSION.minor
             ),
         });
     }
-    Ok(serde_json::from_str(line)?)
+    Ok((version, serde_json::from_str(line)?))
 }
 
 async fn read_message<T: DeserializeOwned>(
     reader: &mut (impl AsyncBufRead + Unpin),
     limit: usize,
-) -> Result<Option<T>, ProtocolError> {
+) -> Result<Option<(Version, T)>, ProtocolError> {
     let mut partial = Vec::new();
     loop {
         let chunk = reader.fill_buf().await?;
@@ -667,13 +672,22 @@ async fn read_message<T: DeserializeOwned>(
 pub async fn read_request(
     reader: &mut (impl AsyncBufRead + Unpin),
 ) -> Result<Option<Request>, ProtocolError> {
-    read_message(reader, MAX_REQUEST_BYTES).await
+    Ok(read_message(reader, MAX_REQUEST_BYTES)
+        .await?
+        .map(|(_, request)| request))
 }
 
 /// As `read_request`, but snapshots may exceed the one-MiB request limit.
 pub async fn read_reply(
     reader: &mut (impl AsyncBufRead + Unpin),
 ) -> Result<Option<Reply>, ProtocolError> {
+    Ok(read_versioned_reply(reader).await?.map(|(_, reply)| reply))
+}
+
+/// Read one reply together with the protocol version declared by that record.
+pub async fn read_versioned_reply(
+    reader: &mut (impl AsyncBufRead + Unpin),
+) -> Result<Option<(Version, Reply)>, ProtocolError> {
     read_message(reader, usize::MAX).await
 }
 

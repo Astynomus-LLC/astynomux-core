@@ -610,6 +610,21 @@ pub(super) async fn exercise() -> Result<()> {
     a.rows("printf 'MISSING:%s\\n' \"$?\"", "MISSING:127")
         .await?;
     assert!(a.inspect().await?.is_null());
+    // A split-tab close pins both the leaf and its foreground. An old tab or
+    // a second client racing to close the survivor cannot delete the session.
+    let current = b.launch("omp").await?;
+    let close_split = |pane, launch: Option<u64>| json!({"type":"close_split_pane","session":session,"pane":pane,"launch":launch});
+    daemon
+        .call(close_split(b.pane, Some(codex)), "error")
+        .await?;
+    assert_eq!(b.inspect().await?["id"], current);
+    daemon
+        .call(close_split(b.pane, Some(current)), "ok")
+        .await?;
+    let refused = daemon.call(close_split(a.pane, None), "error").await?;
+    assert_eq!(refused["code"], "conflict");
+    a.rows("printf 'SURVIVOR:%s\\n' alive", "SURVIVOR:alive")
+        .await?;
     daemon
         .call(json!({"type":"kill","session":session}), "ok")
         .await?;

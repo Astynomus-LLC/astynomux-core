@@ -6,12 +6,16 @@ use tokio::io::BufReader;
 #[tokio::test]
 async fn fragmented_and_adjacent_records_check_version_before_dispatch() {
     let bytes =
-        b"{\"type\":\"future_command\",\"name\":{},\"version\":{\"major\":2,\"minor\":0}}\n";
+        b"{\"type\":\"future_command\",\"name\":{},\"version\":{\"major\":2,\"minor\":37}}\n";
     let e = read_request(&mut BufReader::with_capacity(3, bytes.as_slice()))
         .await
         .unwrap_err();
     assert_eq!(e.code, "unsupported_version");
-    assert!(e.to_string().contains('2'));
+    assert!(e.to_string().contains("2.37"));
+    assert!(
+        e.to_string()
+            .contains(&format!("expected {}.{}", VERSION.major, VERSION.minor))
+    );
 
     let lines = b"{\"version\":{\"major\":1,\"minor\":42},\"type\":\"list\",\"new_field\":{}}\r\n{\"type\":\"kill\",\"session\":9,\"version\":{\"major\":1,\"minor\":0}}\n";
     let mut reader = BufReader::with_capacity(7, lines.as_slice());
@@ -24,6 +28,27 @@ async fn fragmented_and_adjacent_records_check_version_before_dispatch() {
         Some(Request::Kill { session: 9 })
     ));
     assert!(read_request(&mut reader).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn reply_versions_belong_to_individual_records() {
+    let lines = b"{\"type\":\"subscribed\",\"states\":[],\"version\":{\"major\":1,\"minor\":42}}\n{\"version\":{\"major\":1,\"minor\":0},\"type\":\"ended\"}\n";
+    let mut reader = BufReader::with_capacity(7, lines.as_slice());
+    assert!(matches!(
+        read_versioned_reply(&mut reader).await.unwrap(),
+        Some((
+            Version {
+                major: 1,
+                minor: 42
+            },
+            Reply::Subscribed { .. }
+        ))
+    ));
+    assert!(matches!(
+        read_versioned_reply(&mut reader).await.unwrap(),
+        Some((Version { major: 1, minor: 0 }, Reply::Ended))
+    ));
+    assert!(read_versioned_reply(&mut reader).await.unwrap().is_none());
 }
 
 #[tokio::test]
